@@ -249,11 +249,13 @@ fn remove_reply_ok(reply: &Value) -> bool {
     reply["ok"] == true && reply["data"]["removed"] == true
 }
 
-// Go's remove and clear reset memoryStatus, so the ready/idle summary returns instead of the echo.
+// Go's queue removal and result/queue clearing reset memoryStatus, so the
+// ready/idle summary returns instead of the command echo.
 fn clears_activity_message(name: &str, reply: &Value) -> bool {
     match name {
         "batch.clear" => reply["ok"] == true,
         "batch.remove" => remove_reply_ok(reply),
+        "results.clear" => reply["ok"] == true && reply["data"]["cleared"] == true,
         _ => false,
     }
 }
@@ -2938,6 +2940,30 @@ mod queue_remove_tests {
             "conversion.cancel",
             &json!({"ok":false,"error":"no conversion"})
         ));
+    }
+
+    #[test]
+    fn clearing_results_restores_ready_summary_only_for_confirmed_clear() {
+        let reply = super::Registry::new().execute("results.clear", &json!({}));
+        assert!(clears_activity_message("results.clear", &reply));
+        for locale in [Locale::En, Locale::He] {
+            let message = if clears_activity_message("results.clear", &reply) {
+                IDLE_MESSAGE.to_owned()
+            } else {
+                super::command_result_feedback(locale, "results.clear", &reply)
+            };
+            assert_eq!(
+                activity_detail_text(locale, &message, 2, 1),
+                activity_detail_text(locale, IDLE_MESSAGE, 2, 1)
+            );
+        }
+        for refused in [
+            json!({"ok":false,"error":"cannot clear results during conversion"}),
+            json!({"ok":true,"data":{"cleared":false}}),
+            json!({"ok":true,"data":{}}),
+        ] {
+            assert!(!clears_activity_message("results.clear", &refused));
+        }
     }
 
     #[test]
