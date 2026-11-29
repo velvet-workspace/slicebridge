@@ -5,6 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 mod conversion;
+mod discovery;
 mod profiles;
 
 #[derive(Debug, Serialize)]
@@ -151,6 +152,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: true,
         schema: schema::<InspectInput>,
         run: inspect,
+    },
+    ToolSpec {
+        id: "slicers_discover",
+        summary: "Discover installed OEM manifest roots without launching slicers; conversion and executable readiness not validated",
+        read_only: true,
+        schema: schema::<discovery::DiscoveryInput>,
+        run: discovery::discover,
     },
     ToolSpec {
         id: "profiles_catalog",
