@@ -755,7 +755,9 @@ mod tests {
             assert!(ready.contains("qidi"));
         }
         let empty = json!({"ok":true,"data":{"profiles":[]}});
-        assert!(super::ready_after_settings_change(&mut current, &empty, &recovered, None).is_empty());
+        assert!(
+            super::ready_after_settings_change(&mut current, &empty, &recovered, None).is_empty()
+        );
     }
 
     #[test]
