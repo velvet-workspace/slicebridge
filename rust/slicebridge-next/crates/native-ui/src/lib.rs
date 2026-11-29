@@ -99,6 +99,37 @@ impl InstalledSelection {
             "machine":machine,"process":process,"filaments":filaments,"nozzle":nozzle}),
         })
     }
+    pub fn material_names(&self) -> Vec<String> {
+        self.args["filaments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    }
+    /// The catalog is a list of names, not a compatibility guarantee.
+    /// The engine resolves and validates every chosen name on plan/convert.
+    pub fn with_catalog_materials(mut self, catalog: &Value, names: &[String]) -> Option<Self> {
+        if names.is_empty()
+            || names.len() > 16
+            || names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != names.len()
+            || names.iter().any(|name| {
+                !catalog["materials"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["name"].as_str() == Some(name.as_str()))
+            })
+        {
+            return None;
+        }
+        self.args["filaments"] = json!(names);
+        Some(self)
+    }
     pub fn label(&self) -> String {
         format!(
             "{} / {} / {}",
@@ -375,5 +406,70 @@ mod direct_selection_tests {
         w.clear_installed();
         assert!(w.request(Action::Plan).is_none() && w.destination().is_none());
         println!("retained output: {}", destination.display());
+    }
+}
+
+#[cfg(test)]
+mod explicit_material_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed X-5-Series OEM profiles"]
+    fn explicit_catalog_materials_plan_and_save_mixed_project() {
+        let found = discover_installed_profiles().unwrap();
+        let manifest = found["installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|i| i["manifests"].as_array().into_iter().flatten())
+            .find(|m| m["vendor"] == "X-5-Series")
+            .unwrap();
+        let path = PathBuf::from(manifest["path"].as_str().unwrap());
+        let defaults = read_machine_defaults(&path, "X-Plus 5 0.4 nozzle").unwrap();
+        let catalog = read_installed_catalog(&path).unwrap();
+        let names: Vec<String> = ["PLA", "PETG", "ABS"]
+            .iter()
+            .map(|m| format!("Generic {m} @Qidi X-Plus 5 0.4 nozzle"))
+            .collect();
+        let initial = InstalledSelection::from_defaults(&defaults).unwrap();
+        assert!(initial
+            .clone()
+            .with_catalog_materials(&catalog, &[])
+            .is_none());
+        assert!(initial
+            .clone()
+            .with_catalog_materials(&catalog, &["not in catalog".into()])
+            .is_none());
+        let selected = initial.with_catalog_materials(&catalog, &names).unwrap();
+        assert_eq!(selected.material_names(), names);
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-mixed-three.3mf")
+            .canonicalize()
+            .unwrap();
+        let before = std::fs::read(&source).unwrap();
+        let manifest_before = std::fs::read(&path).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("slicecraft-ui-materials-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dest = root.join("converted.3mf");
+        let mut w = Workspace::default();
+        w.select(Selection::Source, source.clone());
+        w.select_installed(selected);
+        w.request(Action::Plan).unwrap().execute().unwrap();
+        w.select(Selection::Destination, dest.clone());
+        let result = w.request(Action::Convert).unwrap().execute().unwrap();
+        let types: Vec<_> = result["receipt"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["PLA", "PETG", "ABS"]);
+        assert_eq!(result["readback"]["slice_caches"], 0);
+        assert!(dest.is_file());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), manifest_before);
+        w.clear_installed();
+        assert!(w.destination().is_none() && w.request(Action::Convert).is_none());
+        println!("retained mixed-material output: {}", dest.display());
     }
 }

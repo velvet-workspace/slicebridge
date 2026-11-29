@@ -45,6 +45,8 @@ struct InspectWindow {
     catalog: Option<(PathBuf, Value)>,
     defaults: Option<Value>,
     catalog_page: usize,
+    material_page: usize,
+    material_choices: Vec<String>,
 }
 
 impl InspectWindow {
@@ -126,7 +128,13 @@ impl InspectWindow {
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 match result {
-                    Ok(data) => v.defaults = Some(data),
+                    Ok(data) => {
+                        v.material_choices = InstalledSelection::from_defaults(&data)
+                            .map(|s| s.material_names())
+                            .unwrap_or_default();
+                        v.material_page = 0;
+                        v.defaults = Some(data);
+                    }
                     Err(e) => v.dialog_error = Some(format!("{}: {}", e.code, e.message)),
                 }
                 cx.notify();
@@ -334,10 +342,10 @@ fn feedback(view: &InspectWindow, l: Language) -> Div {
     let Some((action, result)) = &view.workspace.feedback else {
         let hint = if view.workspace.source().is_none() {
             l.t("Select a project to begin.", "בחרו פרויקט כדי להתחיל.")
-        } else if view.workspace.bundle().is_none() {
+        } else if view.workspace.bundle().is_none() && view.workspace.installed().is_none() {
             l.t(
-                "Choose an already resolved OEM bundle.",
-                "בחרו חבילת פרופילים שכבר נפתרה.",
+                "Choose installed profiles or an already resolved OEM bundle.",
+                "בחרו פרופילים מותקנים או חבילת פרופילים שכבר נפתרה.",
             )
         } else {
             l.t(
@@ -565,15 +573,89 @@ fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWi
                 l,
             ));
         }
-        if let Some(selection) = InstalledSelection::from_defaults(defaults) {
+        if let (Some(initial), Some((_, catalog))) =
+            (InstalledSelection::from_defaults(defaults), &view.catalog)
+        {
+            let materials = catalog["materials"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let start = view.material_page.saturating_mul(PAGE).min(materials.len());
+            let end = start.saturating_add(PAGE).min(materials.len());
+            body = body
+                .child(l.t("Select installed materials", "בחירת חומרים מותקנים"))
+                .child(div().text_sm().child(view.material_choices.join(" / ")))
+                .child(
+                    Button::new("reset-materials")
+                        .label(l.t("Restore defaults", "שחזור ברירות מחדל"))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.material_choices = initial.material_names();
+                            v.workspace.clear_installed();
+                            cx.notify();
+                        })),
+                );
+            for (i, entry) in materials.iter().enumerate().skip(start).take(PAGE) {
+                let Some(name) = entry["name"].as_str() else {
+                    continue;
+                };
+                let name = name.to_owned();
+                let chosen = view.material_choices.contains(&name);
+                let label = format!("{} {}", if chosen { "[x]" } else { "[ ]" }, name);
+                body = body.child(
+                    Button::new(SharedString::from(format!("material-{i}")))
+                        .label(SharedString::from(label))
+                        .disabled(busy || (!chosen && view.material_choices.len() >= 16))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.material_choices.contains(&name) {
+                                v.material_choices.retain(|n| n != &name);
+                            } else if v.material_choices.len() < 16 {
+                                v.material_choices.push(name.clone());
+                            }
+                            v.workspace.clear_installed();
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body.child(
+                direction(div().flex().items_center().gap_2(), l)
+                    .child(
+                        Button::new("material-prev")
+                            .label(l.t("Previous", "הקודם"))
+                            .disabled(busy || start == 0)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.material_page = v.material_page.saturating_sub(1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().child(format!(
+                        "{}-{} / {}",
+                        if materials.is_empty() { 0 } else { start + 1 },
+                        end,
+                        materials.len()
+                    )))
+                    .child(
+                        Button::new("material-next")
+                            .label(l.t("Next", "הבא"))
+                            .disabled(busy || end >= materials.len())
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.material_page += 1;
+                                cx.notify();
+                            })),
+                    ),
+            );
+            let selection = InstalledSelection::from_defaults(defaults)
+                .and_then(|s| s.with_catalog_materials(catalog, &view.material_choices));
             body = body.child(
                 Button::new("use-installed-defaults")
-                    .label(l.t("Use these installed profiles", "השתמש בפרופילים המותקנים"))
-                    .disabled(busy)
+                    .label(l.t("Use selected profiles", "השתמש בפרופילים שנבחרו"))
+                    .disabled(busy || selection.is_none())
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.workspace.select_installed(selection.clone());
-                        v.dialog_error = None;
-                        cx.notify();
+                        if let Some(s) = &selection {
+                            v.workspace.select_installed(s.clone());
+                            v.dialog_error = None;
+                            cx.notify();
+                        }
                     })),
             );
         }
@@ -582,8 +664,8 @@ fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWi
         }
         body = body.child(aligned(
             div().text_sm().text_color(rgb(MUTED)).child(l.t(
-                "Declared defaults only; conversion compatibility not validated.",
-                "ברירות מחדל מוצהרות בלבד; התאמת ההמרה טרם אומתה.",
+                "Catalog selection is not a compatibility guarantee; validate with the engine.",
+                "בחירה מהקטלוג אינה מבטיחה תאימות; יש לאמת במנוע.",
             )),
             l,
         ));
