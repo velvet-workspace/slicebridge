@@ -1986,11 +1986,10 @@ impl SliceBridgeWindow {
             return;
         }
         let selected = paths.clone();
-        let existing: Vec<PathBuf> =
-            queue_display_paths(&snap, self.suppressed_source.as_deref())
-                .into_iter()
-                .map(PathBuf::from)
-                .collect();
+        let existing: Vec<PathBuf> = queue_display_paths(&snap, self.suppressed_source.as_deref())
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
         // Collect only the new selection, just as Go's picker does. Sorting
         // the combined list would reorder previously queued conversions.
         let combined = collect_source_files(paths).and_then(|incoming| {
