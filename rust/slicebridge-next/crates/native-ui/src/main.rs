@@ -1,10 +1,10 @@
-//! Native read-only inspection window. Domain logic remains in the engine.
+//! Native project conversion workbench; all domain logic remains in the engine.
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::Button;
 use gpui_kit::*;
-use serde_json::{json, Value};
-use slicebridge_next_engine::{call, CommandError, Context as EngineContext};
-use std::path::PathBuf;
+use serde_json::Value;
+use slicecraft_native_ui::{Action, Selection, Workspace};
+use std::path::{Path, PathBuf};
 
 const BG: u32 = 0xf4f6f9;
 const PANEL: u32 = 0xffffff;
@@ -13,28 +13,12 @@ const MUTED: u32 = 0x4f6174;
 const STROKE: u32 = 0xd2dce7;
 const ERROR: u32 = 0x9b2424;
 
-#[derive(Default)]
-enum State {
-    #[default]
-    Empty,
-    Reading,
-    Ready {
-        source: PathBuf,
-        data: Value,
-    },
-    Failed {
-        source: Option<PathBuf>,
-        error: String,
-    },
-}
-
 #[derive(Clone, Copy, Default)]
 enum Language {
     #[default]
     En,
     He,
 }
-
 impl Language {
     fn rtl(self) -> bool {
         matches!(self, Self::He)
@@ -49,29 +33,43 @@ impl Language {
 
 #[derive(Default)]
 struct InspectWindow {
-    state: State,
+    workspace: Workspace,
     busy: bool,
+    active: Option<Action>,
+    dialog_error: Option<String>,
     language: Language,
 }
 
-fn inspect(path: &PathBuf) -> Result<Value, CommandError> {
-    call(
-        &EngineContext::local(),
-        "project_inspect",
-        json!({"source": path}),
-    )
-}
-
 impl InspectWindow {
-    fn choose(&mut self, cx: &mut Context<Self>) {
+    fn complete_selection(&mut self, selection: Selection, path: PathBuf, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.workspace.select(selection, path);
+        self.dialog_error = None;
+        if matches!(selection, Selection::Source) {
+            self.run(Action::Inspect, cx);
+        }
+        cx.notify();
+    }
+    fn finish_dialog(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.dialog_error = error;
+        cx.notify();
+    }
+    fn choose(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
+        let lang = self.language;
+        let title = match selection {
+            Selection::Source => lang.t("Choose an editable 3MF project", "בחירת פרויקט 3MF עריך"),
+            Selection::Bundle => lang.t(
+                "Choose a resolved OEM profile bundle (JSON)",
+                "בחירת חבילת פרופילים פתורה (JSON)",
+            ),
+            Selection::Destination => return,
+        };
         self.busy = true;
-        let title = self.language.t(
-            "Choose an editable 3MF project",
-            "\u{05d1}\u{05d7}\u{05e8}\u{05d5} \u{05e4}\u{05e8}\u{05d5}\u{05d9}\u{05e7}\u{05d8} 3MF",
-        );
+        self.dialog_error = None;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -80,46 +78,75 @@ impl InspectWindow {
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let selected = match picker.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                Ok(Ok(None)) => None,
-                Ok(Err(error)) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.state = State::Failed {
-                            source: None,
-                            error: error.to_string(),
-                        };
-                        view.busy = false;
-                        cx.notify();
-                    });
-                    return;
-                }
-                Err(_) => None,
+            let _ = match picker.await {
+                Ok(Ok(Some(paths))) => this.update(cx, |view, cx| {
+                    if let Some(path) = paths.into_iter().next() {
+                        view.complete_selection(selection, path, cx);
+                    } else {
+                        view.finish_dialog(None, cx);
+                    }
+                }),
+                Ok(Err(error)) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
+                Ok(Ok(None)) => this.update(cx, |view, cx| view.finish_dialog(None, cx)),
+                Err(error) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
             };
-            let Some(source) = selected else {
-                let _ = this.update(cx, |view, cx| {
-                    view.busy = false;
-                    cx.notify();
-                });
-                return;
+        })
+        .detach();
+    }
+    fn choose_destination(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.workspace.request(Action::Plan).is_none() {
+            return;
+        }
+        let directory = self
+            .workspace
+            .source()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."))
+            .to_owned();
+        self.busy = true;
+        self.dialog_error = None;
+        let picker = cx.prompt_for_new_path(&directory, Some("converted.3mf"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = match picker.await {
+                Ok(Ok(Some(path))) => this.update(cx, |view, cx| {
+                    view.complete_selection(Selection::Destination, path, cx)
+                }),
+                Ok(Err(error)) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
+                Ok(Ok(None)) => this.update(cx, |view, cx| view.finish_dialog(None, cx)),
+                Err(error) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
             };
-            let _ = this.update(cx, |view, cx| {
-                view.state = State::Reading;
-                cx.notify();
-            });
-            let read_source = source.clone();
+        })
+        .detach();
+    }
+    fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(request) = self.workspace.request(action) else {
+            return;
+        };
+        self.busy = true;
+        self.active = Some(action);
+        self.dialog_error = None;
+        self.workspace.feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { inspect(&read_source) })
+                .spawn(async move { request.execute() })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.state = match result {
-                    Ok(data) => State::Ready { source, data },
-                    Err(error) => State::Failed {
-                        source: Some(source),
-                        error: format!("{}: {}", error.code, error.message),
-                    },
-                };
+                view.workspace.finish(action, result);
+                view.active = None;
                 view.busy = false;
                 cx.notify();
             });
@@ -135,63 +162,286 @@ fn aligned(element: Div, lang: Language) -> Div {
         element
     }
 }
-
-fn fact(label: &'static str, value: String, lang: Language) -> Div {
-    let row = div().flex().items_center().justify_between().gap_3();
-    let row = if lang.rtl() {
+fn direction(row: Div, lang: Language) -> Div {
+    if lang.rtl() {
         row.flex_row_reverse()
     } else {
         row.flex_row()
-    };
-    row.child(div().text_color(rgb(MUTED)).child(label))
+    }
+}
+fn panel() -> Div {
+    div()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(STROKE))
+        .bg(rgb(PANEL))
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2()
+}
+fn fact(label: &'static str, value: String, lang: Language) -> Div {
+    direction(div().flex().items_center().justify_between().gap_3(), lang)
+        .child(div().text_color(rgb(MUTED)).child(label))
         .child(div().text_color(rgb(INK)).child(value))
+}
+fn val(value: &Value, lang: Language) -> String {
+    match value {
+        Value::String(s) if !s.is_empty() => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => lang.t("Not declared", "לא צוין").to_owned(),
+    }
+}
+fn geometry(data: &Value, l: Language) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(fact(
+            l.t("Printer model", "דגם מדפסת"),
+            val(&data["printer_model"], l),
+            l,
+        ))
+        .child(fact(
+            l.t("Objects", "אובייקטים"),
+            val(&data["objects"], l),
+            l,
+        ))
+        .child(fact(
+            l.t("Vertices", "קודקודים"),
+            val(&data["vertices"], l),
+            l,
+        ))
+        .child(fact(
+            l.t("Triangles", "משולשים"),
+            val(&data["triangles"], l),
+            l,
+        ))
+}
+fn status_title(action: Action, l: Language) -> &'static str {
+    match action {
+        Action::Inspect => l.t("Inspect project", "בדיקת פרויקט"),
+        Action::Plan => l.t("Validate conversion", "אימות המרה"),
+        Action::Convert => l.t("Convert and save", "המרה ושמירה"),
+    }
+}
+fn feedback(view: &InspectWindow, l: Language) -> Div {
+    if let Some(error) = &view.dialog_error {
+        return aligned(div().text_color(rgb(ERROR)).child(error.clone()), l);
+    }
+    if let Some(action) = view.active {
+        return aligned(
+            div()
+                .text_color(rgb(MUTED))
+                .child(format!("{}…", status_title(action, l))),
+            l,
+        );
+    }
+    let Some((action, result)) = &view.workspace.feedback else {
+        let hint = if view.workspace.source().is_none() {
+            l.t("Select a project to begin.", "בחרו פרויקט כדי להתחיל.")
+        } else if view.workspace.bundle().is_none() {
+            l.t(
+                "Choose an already resolved OEM bundle.",
+                "בחרו חבילת פרופילים שכבר נפתרה.",
+            )
+        } else {
+            l.t(
+                "Validate the selection, or choose a new output file and convert.",
+                "אמתו את הבחירה, או בחרו קובץ פלט חדש ובצעו המרה.",
+            )
+        };
+        return aligned(div().text_color(rgb(MUTED)).child(hint), l);
+    };
+    match result {
+        Err(error) => aligned(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(ERROR))
+                        .child(l.t("Operation failed", "הפעולה נכשלה")),
+                )
+                .child(format!("{}: {}", error.code, error.message)),
+            l,
+        ),
+        Ok(data) => match action {
+            Action::Inspect => geometry(data, l),
+            Action::Plan => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(aligned(
+                    div().child(l.t("Conversion validated by the engine", "ההמרה אומתה במנוע")),
+                    l,
+                ))
+                .child(fact(
+                    l.t("Target printer", "מדפסת יעד"),
+                    val(&data["validation"]["printer"], l),
+                    l,
+                ))
+                .child(fact(l.t("Nozzle", "נחיר"), val(&data["nozzle"], l), l))
+                .child(fact(
+                    l.t("Material slots", "מקומות לחומרים"),
+                    val(&data["validation"]["slot_count"], l),
+                    l,
+                )),
+            Action::Convert => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(aligned(
+                    div().child(l.t(
+                        "New project saved and read back",
+                        "פרויקט חדש נשמר ונקרא מחדש",
+                    )),
+                    l,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(val(&data["destination"], l)),
+                )
+                .child(geometry(&data["readback"], l))
+                .child(fact(
+                    l.t("Slice caches", "נתוני חיתוך שמורים"),
+                    val(&data["readback"]["slice_caches"], l),
+                    l,
+                ))
+                .child(aligned(
+                    div().text_sm().text_color(rgb(MUTED)).child(l.t(
+                        "Import into the destination slicer has not been checked here.",
+                        "פתיחה בסלייסר היעד לא אומתה כאן.",
+                    )),
+                    l,
+                )),
+        },
+    }
+}
+fn selection_row(label: &'static str, path: Option<&PathBuf>, button: Button, l: Language) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            direction(div().flex().items_center().justify_between().gap_2(), l)
+                .child(div().child(label))
+                .child(button),
+        )
+        .child(aligned(
+            div().text_sm().text_color(rgb(MUTED)).child(
+                path.map(|p| p.display().to_string())
+                    .unwrap_or_else(|| l.t("Not selected", "לא נבחר").to_owned()),
+            ),
+            l,
+        ))
 }
 
 impl Render for InspectWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.language;
-        let result = match &self.state {
-            State::Empty => aligned(div().text_color(rgb(MUTED)).child(l.t("Select a 3MF file to inspect.", "\u{05d1}\u{05d7}\u{05e8}\u{05d5} \u{05e7}\u{05d5}\u{05d1}\u{05e5} 3MF \u{05dc}\u{05d1}\u{05d3}\u{05d9}\u{05e7}\u{05d4}.")), l),
-            State::Reading => aligned(div().text_color(rgb(MUTED)).child(l.t("Reading project...", "\u{05e7}\u{05d5}\u{05e8}\u{05d0} \u{05e4}\u{05e8}\u{05d5}\u{05d9}\u{05e7}\u{05d8}...")), l),
-            State::Failed { source, error } => aligned(div().flex().flex_col().gap_2()
-                .child(div().text_color(rgb(ERROR)).child(l.t("Inspection failed", "\u{05d4}\u{05d1}\u{05d3}\u{05d9}\u{05e7}\u{05d4} \u{05e0}\u{05db}\u{05e9}\u{05dc}\u{05d4}")))
-                .child(source.as_ref().map(|p| p.display().to_string()).unwrap_or_default())
-                .child(error.clone()), l),
-            State::Ready { source, data } => aligned(div().flex().flex_col().gap_3()
-                .child(div().text_lg().child(l.t("Project details", "\u{05e4}\u{05e8}\u{05d8}\u{05d9} \u{05d4}\u{05e4}\u{05e8}\u{05d5}\u{05d9}\u{05e7}\u{05d8}")))
-                .child(div().text_sm().text_color(rgb(MUTED)).child(source.display().to_string()))
-                .child(fact(l.t("Printer model", "\u{05d3}\u{05d2}\u{05dd} \u{05de}\u{05d3}\u{05e4}\u{05e1}\u{05ea}"), data["printer_model"].as_str().filter(|s| !s.is_empty()).unwrap_or(l.t("Not declared", "\u{05dc}\u{05d0} \u{05e6}\u{05d5}\u{05d9}\u{05df}")).to_string(), l))
-                .child(fact(l.t("Objects", "\u{05d0}\u{05d5}\u{05d1}\u{05d9}\u{05d9}\u{05e7}\u{05d8}\u{05d9}\u{05dd}"), data["objects"].to_string(), l))
-                .child(fact(l.t("Vertices", "\u{05e7}\u{05d5}\u{05d3}\u{05e7}\u{05d5}\u{05d3}\u{05d9}\u{05dd}"), data["vertices"].to_string(), l))
-                .child(fact(l.t("Triangles", "\u{05de}\u{05e9}\u{05d5}\u{05dc}\u{05e9}\u{05d9}\u{05dd}"), data["triangles"].to_string(), l))
-                .child(fact(l.t("Instances", "\u{05de}\u{05d5}\u{05e4}\u{05e2}\u{05d9}\u{05dd}"), data["instances"].to_string(), l)), l),
-        };
-        let actions = div().flex().items_center().gap_2();
-        let actions = if l.rtl() {
-            actions.flex_row_reverse()
-        } else {
-            actions.flex_row()
-        };
-        div().size_full().bg(rgb(BG)).text_color(rgb(INK)).p_6().flex().flex_col().gap_4()
-            .child(aligned(div().text_lg().child("SliceCraft"), l))
-            .child(aligned(div().text_color(rgb(MUTED)).child(l.t("Editable project inspector", "\u{05d1}\u{05d5}\u{05d3}\u{05e7} \u{05e4}\u{05e8}\u{05d5}\u{05d9}\u{05e7}\u{05d8}\u{05d9}\u{05dd} \u{05e2}\u{05e8}\u{05d9}\u{05db}\u{05d9}\u{05dd}")), l))
-            .child(actions
-                .child(Button::new("choose-project").label(l.t("Choose 3MF", "\u{05d1}\u{05d7}\u{05d9}\u{05e8}\u{05ea} 3MF")).disabled(self.busy).on_click(cx.listener(|view, _, _, cx| view.choose(cx))))
-                .child(Button::new("language").label(l.t("HE", "EN")).on_click(cx.listener(|view, _, _, cx| {
-                    view.language = if view.language.rtl() { Language::En } else { Language::He };
-                    cx.notify();
-                }))))
-            .child(div().rounded_lg().border_1().border_color(rgb(STROKE)).bg(rgb(PANEL)).p_4().child(result))
+        let busy = self.busy;
+        let can_plan = self.workspace.request(Action::Plan).is_some();
+        let can_convert = self.workspace.request(Action::Convert).is_some();
+        let header = direction(div().flex().items_center().justify_between(), l)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(aligned(div().text_lg().child("SliceCraft"), l))
+                    .child(aligned(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(l.t("Editable 3MF conversion", "המרת פרויקטים עריכים")),
+                        l,
+                    )),
+            )
+            .child(
+                Button::new("language")
+                    .label(l.t("עברית", "English"))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.language = if view.language.rtl() {
+                            Language::En
+                        } else {
+                            Language::He
+                        };
+                        cx.notify();
+                    })),
+            );
+        let inputs = panel()
+            .child(selection_row(
+                l.t("Source project", "פרויקט מקור"),
+                self.workspace.source(),
+                Button::new("choose-project")
+                    .label(l.t("Choose 3MF", "בחירת 3MF"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.choose(Selection::Source, cx))),
+                l,
+            ))
+            .child(selection_row(
+                l.t("Resolved OEM bundle (JSON)", "חבילת פרופילים פתורה (JSON)"),
+                self.workspace.bundle(),
+                Button::new("choose-bundle")
+                    .label(l.t("Choose bundle", "בחירת חבילה"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.choose(Selection::Bundle, cx))),
+                l,
+            ))
+            .child(selection_row(
+                l.t("New output file", "קובץ פלט חדש"),
+                self.workspace.destination(),
+                Button::new("choose-output")
+                    .label(l.t("Choose destination", "בחירת יעד"))
+                    .disabled(busy || !can_plan)
+                    .on_click(cx.listener(|v, _, _, cx| v.choose_destination(cx))),
+                l,
+            ));
+        let actions = direction(div().flex().items_center().gap_2(), l)
+            .child(
+                Button::new("plan")
+                    .label(status_title(Action::Plan, l))
+                    .disabled(busy || !can_plan)
+                    .on_click(cx.listener(|v, _, _, cx| v.run(Action::Plan, cx))),
+            )
+            .child(
+                Button::new("convert")
+                    .label(status_title(Action::Convert, l))
+                    .disabled(busy || !can_convert)
+                    .on_click(cx.listener(|v, _, _, cx| v.run(Action::Convert, cx))),
+            );
+        div()
+            .id("workbench-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .text_color(rgb(INK))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(header)
+            .child(inputs)
+            .child(actions)
+            .child(panel().child(feedback(self, l)))
     }
 }
 
 fn main() {
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
-        let bounds = Bounds::centered(None, size(px(720.), px(540.)), cx);
+        let bounds = Bounds::centered(None, size(px(820.), px(700.)), cx);
         let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("SliceCraft".into()),
+                ..Default::default()
+            }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(500.), px(420.))),
+            window_min_size: Some(size(px(560.), px(480.))),
             ..Default::default()
         };
         if let Err(error) =
