@@ -343,23 +343,18 @@ fn observe_output_folder_opener(command: &mut Command) -> Result<(), String> {
     }
 }
 
-// The OS opener can spawn successfully yet exit with failure. Surface that
-// failure in the existing localized result feedback, not as a false success.
-fn output_folder_opener_feedback(
-    locale: Locale,
-    folder: &Path,
-    outcome: Result<(), String>,
-) -> String {
-    match outcome {
-        Ok(()) => folder.to_string_lossy().into_owned(),
-        Err(detail) => format!("{}: {detail}", locale.text("outputFolderOpenError")),
-    }
+// Stable app.js openFolder changes activity only on failure. A successful
+// OS opener must leave the current conversion summary (or other activity) intact.
+fn output_folder_opener_feedback(locale: Locale, outcome: Result<(), String>) -> Option<String> {
+    outcome
+        .err()
+        .map(|detail| format!("{}: {detail}", locale.text("outputFolderOpenError")))
 }
 
 #[cfg(test)]
 mod output_folder_opener_feedback_tests {
     use super::{observe_output_folder_opener, output_folder_opener_feedback, Locale};
-    use std::{path::Path, process::Command};
+    use std::process::Command;
 
     #[test]
     fn missing_os_opener_is_not_reported_as_launched() {
@@ -375,26 +370,22 @@ mod output_folder_opener_feedback_tests {
         let observed = observe_output_folder_opener(&mut command)
             .expect_err("a successfully spawned opener that exits 7 must not be success");
         assert!(observed.contains('7'));
-        let feedback =
-            output_folder_opener_feedback(Locale::He, Path::new("converted"), Err(observed));
+        let feedback = output_folder_opener_feedback(Locale::He, Err(observed))
+            .expect("opener failure must be displayed");
         assert!(feedback.starts_with("לא ניתן לפתוח את תיקיית התוצרים: "));
     }
 
     #[test]
     fn real_output_folder_action_distinguishes_success_from_opener_exit_or_spawn_failure() {
-        let folder = Path::new("converted");
         for (locale, label) in [
             (Locale::He, "לא ניתן לפתוח את תיקיית התוצרים"),
             (Locale::En, "Could not open output folder"),
         ] {
-            assert_eq!(
-                output_folder_opener_feedback(locale, folder, Ok(())),
-                "converted"
-            );
+            assert_eq!(output_folder_opener_feedback(locale, Ok(())), None);
             for detail in ["exit status: 7", "OS error: permission denied"] {
                 assert_eq!(
-                    output_folder_opener_feedback(locale, folder, Err(detail.to_owned())),
-                    format!("{label}: {detail}")
+                    output_folder_opener_feedback(locale, Err(detail.to_owned())),
+                    Some(format!("{label}: {detail}"))
                 );
             }
         }
@@ -2113,8 +2104,10 @@ impl SliceBridgeWindow {
                 if output_folder(&view.commands.snapshot()).as_ref() != Some(&folder) {
                     return;
                 }
-                view.last_message = output_folder_opener_feedback(view.locale, &folder, outcome);
-                cx.notify();
+                if let Some(message) = output_folder_opener_feedback(view.locale, outcome) {
+                    view.last_message = message;
+                    cx.notify();
+                }
             });
         })
         .detach();
