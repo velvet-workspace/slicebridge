@@ -4,8 +4,8 @@ use gpui_kit::component::button::Button;
 use gpui_kit::*;
 use serde_json::Value;
 use slicecraft_native_ui::{
-    discover_installed_profiles, read_installed_catalog, read_machine_defaults, Action, Selection,
-    Workspace,
+    discover_installed_profiles, read_installed_catalog, read_machine_defaults, Action,
+    InstalledSelection, Selection, Workspace,
 };
 use std::path::{Path, PathBuf};
 
@@ -54,6 +54,7 @@ impl InspectWindow {
         }
         self.busy = true;
         self.dialog_error = None;
+        self.workspace.clear_installed();
         self.installed = None;
         self.catalog = None;
         self.defaults = None;
@@ -80,6 +81,7 @@ impl InspectWindow {
         }
         self.busy = true;
         self.dialog_error = None;
+        self.workspace.clear_installed();
         self.catalog = None;
         self.defaults = None;
         self.catalog_page = 0;
@@ -111,6 +113,7 @@ impl InspectWindow {
             return;
         };
         let path = path.clone();
+        self.workspace.clear_installed();
         self.busy = true;
         self.dialog_error = None;
         self.defaults = None;
@@ -561,6 +564,21 @@ fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWi
                 format!("{} ({})", val(&slot["name"], l), val(&slot["status"], l)),
                 l,
             ));
+        }
+        if let Some(selection) = InstalledSelection::from_defaults(defaults) {
+            body = body.child(
+                Button::new("use-installed-defaults")
+                    .label(l.t("Use these installed profiles", "השתמש בפרופילים המותקנים"))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.workspace.select_installed(selection.clone());
+                        v.dialog_error = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        if let Some(selection) = view.workspace.installed() {
+            body = body.child(fact(l.t("Active target", "יעד פעיל"), selection.label(), l));
         }
         body = body.child(aligned(
             div().text_sm().text_color(rgb(MUTED)).child(l.t(

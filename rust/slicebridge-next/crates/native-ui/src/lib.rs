@@ -23,10 +23,30 @@ pub struct Request {
     source: PathBuf,
     bundle: Option<PathBuf>,
     destination: Option<PathBuf>,
+    installed: Option<InstalledSelection>,
 }
 
 impl Request {
     pub fn execute(self) -> Result<Value, CommandError> {
+        if let Some(selection) = self.installed {
+            match self.action {
+                Action::Plan => {
+                    return call(
+                        &Context::local(),
+                        "project_plan_qidi",
+                        json!({"source":self.source,"selection":selection.args}),
+                    )
+                }
+                Action::Convert => {
+                    return call(
+                        &Context::local(),
+                        "project_convert_qidi",
+                        json!({"source":self.source,"selection":selection.args,"destination":self.destination}),
+                    )
+                }
+                Action::Inspect => {}
+            }
+        }
         let (id, args) = match self.action {
             Action::Inspect => ("project_inspect", json!({"source": self.source})),
             Action::Plan => (
@@ -42,11 +62,59 @@ impl Request {
     }
 }
 
+/// An explicit selection for the currently implemented installed-profile route.
+/// This is a transport input only; the shared engine re-resolves and validates it.
+#[derive(Clone, Debug)]
+pub struct InstalledSelection {
+    args: Value,
+}
+impl InstalledSelection {
+    pub fn from_defaults(defaults: &Value) -> Option<Self> {
+        if defaults["vendor"].as_str()? != "X-5-Series" {
+            return None;
+        }
+        let machine = defaults["machine"].as_str()?;
+        // Existing direct command accepts only this exact OEM identity.
+        let nozzle = machine.strip_prefix("X-Plus 5 ")?.strip_suffix(" nozzle")?;
+        if defaults["process"]["status"] != "resolved" {
+            return None;
+        }
+        let process = defaults["process"]["name"].as_str()?;
+        let slots = defaults["filaments"]["slots"].as_array()?;
+        let mut filaments = Vec::new();
+        for slot in slots {
+            if slot["status"] != "resolved" {
+                return None;
+            }
+            let name = slot["name"].as_str()?;
+            if !filaments.contains(&name) {
+                filaments.push(name);
+            }
+        }
+        if filaments.is_empty() {
+            return None;
+        }
+        Some(Self {
+            args: json!({"manifest":defaults["manifest"].as_str()?,
+            "machine":machine,"process":process,"filaments":filaments,"nozzle":nozzle}),
+        })
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{} / {} / {}",
+            self.args["machine"].as_str().unwrap_or_default(),
+            self.args["process"].as_str().unwrap_or_default(),
+            self.args["filaments"]
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Workspace {
     source: Option<PathBuf>,
     bundle: Option<PathBuf>,
     destination: Option<PathBuf>,
+    installed: Option<InstalledSelection>,
     pub feedback: Option<(Action, Result<Value, CommandError>)>,
 }
 
@@ -61,6 +129,21 @@ impl Workspace {
         self.destination.as_ref()
     }
 
+    pub fn installed(&self) -> Option<&InstalledSelection> {
+        self.installed.as_ref()
+    }
+    pub fn select_installed(&mut self, selection: InstalledSelection) {
+        self.installed = Some(selection);
+        self.bundle = None;
+        self.destination = None;
+        self.feedback = None;
+    }
+    pub fn clear_installed(&mut self) {
+        if self.installed.take().is_some() {
+            self.destination = None;
+            self.feedback = None;
+        }
+    }
     pub fn select(&mut self, selection: Selection, path: PathBuf) {
         match selection {
             Selection::Source => {
@@ -68,6 +151,7 @@ impl Workspace {
                 self.destination = None;
             }
             Selection::Bundle => {
+                self.installed = None;
                 self.bundle = Some(path);
                 self.destination = None;
             }
@@ -86,6 +170,7 @@ impl Workspace {
         let source = self.source.clone()?;
         let bundle = match action {
             Action::Inspect => None,
+            _ if self.installed.is_some() => None,
             _ => Some(self.bundle.clone()?),
         };
         let destination = match action {
@@ -97,6 +182,7 @@ impl Workspace {
             source,
             bundle,
             destination,
+            installed: self.installed.clone(),
         })
     }
 
@@ -230,5 +316,64 @@ mod installed_tests {
             }
         }
         panic!("no installed machine defaults resolved");
+    }
+}
+
+#[cfg(test)]
+mod direct_selection_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed X-5-Series OEM profiles"]
+    fn installed_default_selection_plans_and_saves() {
+        let found = discover_installed_profiles().unwrap();
+        let manifest = found["installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|i| i["manifests"].as_array().into_iter().flatten())
+            .find(|m| m["vendor"] == "X-5-Series")
+            .expect("installed manifest");
+        let path = PathBuf::from(manifest["path"].as_str().unwrap());
+        let defaults = read_machine_defaults(&path, "X-Plus 5 0.4 nozzle").unwrap();
+        let selected = InstalledSelection::from_defaults(&defaults).expect("resolved OEM defaults");
+        println!("selected: {}", selected.label());
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf")
+            .canonicalize()
+            .unwrap();
+        let before = std::fs::read(&source).unwrap();
+        let manifest_before = std::fs::read(&path).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("slicecraft-ui-direct-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("converted.3mf");
+        let mut w = Workspace::default();
+        w.select(Selection::Source, source.clone());
+        w.select(Selection::Bundle, PathBuf::from("old.json"));
+        w.select(Selection::Destination, root.join("stale.3mf"));
+        w.select_installed(selected);
+        assert!(w.bundle().is_none() && w.destination().is_none());
+        let plan = w.request(Action::Plan).unwrap().execute().unwrap();
+        assert_eq!(plan["profile_source"], "fresh_qidi_selection");
+        w.select(Selection::Destination, destination.clone());
+        let result = w.request(Action::Convert).unwrap().execute().unwrap();
+        assert_eq!(result["readback"]["triangles"], 4);
+        assert_eq!(result["readback"]["slice_caches"], 0);
+        assert!(destination.is_file());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), manifest_before);
+        let output = std::fs::read(&destination).unwrap();
+        assert_eq!(
+            w.request(Action::Convert)
+                .unwrap()
+                .execute()
+                .unwrap_err()
+                .code,
+            "destination_exists"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), output);
+        w.clear_installed();
+        assert!(w.request(Action::Plan).is_none() && w.destination().is_none());
+        println!("retained output: {}", destination.display());
     }
 }
