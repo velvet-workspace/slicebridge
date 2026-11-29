@@ -231,11 +231,12 @@ impl SliceBridgeWindow {
             self.settings_loaded = reply["data"].clone();
             let fresh = self.commands.execute("profiles.discover", &json!({}));
             self.ready_profiles = fresh["data"].clone();
-            self.ready_oem_targets = ready_from_preferences(
+            let ready = ready_from_preferences(
                 &self.ready_profiles,
                 &self.settings_loaded,
                 self.source_nozzle.as_deref(),
             );
+            self.set_ready_oem_targets(ready);
             self.settings_open = false;
             self.settings_draft = Value::Null;
             self.settings_error.clear();
@@ -280,11 +281,12 @@ impl SliceBridgeWindow {
         let discovered = self.commands.execute("profiles.discover", &json!({}));
         if discovered["ok"] == true {
             self.ready_profiles = discovered["data"].clone();
-            self.ready_oem_targets = ready_from_preferences(
+            let ready = ready_from_preferences(
                 &self.ready_profiles,
                 &reply["data"]["settings"],
                 self.source_nozzle.as_deref(),
             );
+            self.set_ready_oem_targets(ready);
         }
         self.open_settings(cx);
         self.last_message = message;
