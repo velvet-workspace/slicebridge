@@ -91,22 +91,22 @@ mod append_queue_files_tests {
         let existing: Vec<PathBuf> = (0..200)
             .map(|index| PathBuf::from(format!("{index}.3mf")))
             .collect();
+        let duplicate = vec![PathBuf::from("0.3MF")];
         assert_eq!(
-            append_queue_files(existing.clone(), vec![PathBuf::from("0.3MF")], Locale::He).unwrap(),
+            append_queue_files(existing.clone(), duplicate, Locale::He).unwrap(),
             existing
         );
-        for (locale, expected) in [
-            (Locale::En, "Could not add projects: You can queue a maximum of 200 projects."),
-            (Locale::He, "לא ניתן להוסיף קבצים: מותר להוסיף לכל היותר 200 קבצים."),
-        ] {
-            let error = append_queue_files(
-                existing.clone(),
-                vec![PathBuf::from("new.3mf")],
-                locale,
-            )
-            .unwrap_err();
-            assert_eq!(source_add_error_feedback(locale, &error), expected);
-        }
+        let extra = vec![PathBuf::from("new.3mf")];
+        let en = append_queue_files(existing.clone(), extra.clone(), Locale::En).unwrap_err();
+        let he = append_queue_files(existing, extra, Locale::He).unwrap_err();
+        assert_eq!(
+            source_add_error_feedback(Locale::En, &en),
+            "Could not add projects: You can queue a maximum of 200 projects."
+        );
+        assert_eq!(
+            source_add_error_feedback(Locale::He, &he),
+            "לא ניתן להוסיף קבצים: מותר להוסיף לכל היותר 200 קבצים."
+        );
     }
 }
 
