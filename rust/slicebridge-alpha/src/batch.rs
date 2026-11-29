@@ -1202,7 +1202,8 @@ impl Registry {
         }
         session.batch_staged = paths;
         Ok(json!({"staged":session.batch_staged.len(),
-            "paths":session.batch_staged}))
+            "paths":session.batch_staged,
+            "added_source":added_source}))
     }
 
     pub(crate) fn batch_directory(&self, params: &Value) -> Result<Value, String> {
@@ -2333,15 +2334,13 @@ mod tests {
             state.batch = Some(json!({"phase":"completed","total":1}));
         }
         let before = registry.snapshot();
-        assert_eq!(
-            registry.execute("batch.stage", &json!({"paths":[one]}))["ok"],
-            true
-        );
+        let duplicate = registry.execute("batch.stage", &json!({"paths":[one]}));
+        assert_eq!(duplicate["ok"], true);
+        assert_eq!(duplicate["data"]["added_source"], false);
         assert_eq!(registry.snapshot(), before);
-        assert_eq!(
-            registry.execute("batch.stage", &json!({"paths":[one,two]}))["ok"],
-            true
-        );
+        let added = registry.execute("batch.stage", &json!({"paths":[one,two]}));
+        assert_eq!(added["ok"], true);
+        assert_eq!(added["data"]["added_source"], true);
         let state = registry.snapshot();
         assert_eq!(state["source"], json!(one));
         assert_eq!(state["batch_selection"]["paths"], json!([one, two]));

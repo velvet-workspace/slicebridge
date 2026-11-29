@@ -1958,15 +1958,19 @@ impl SliceBridgeWindow {
                             self.source_subtitles.remove(key.as_ref());
                         }
                     }
-                    if snap["source"].is_null() {
-                        self.run(
-                            "source.select",
-                            json!({"path":files[0].to_string_lossy()}),
-                            cx,
-                        );
+                    // Go's addFiles returns early for duplicate-only selections.
+                    // Use the Registry's actual new-source decision, while still
+                    // refreshing provenance for explicitly reselected paths.
+                    if reply["data"]["added_source"] == true {
+                        if snap["source"].is_null() {
+                            self.run(
+                                "source.select",
+                                json!({"path":files[0].to_string_lossy()}),
+                                cx,
+                            );
+                        }
+                        self.last_message = IDLE_MESSAGE.into();
                     }
-                    // Go's file staging resets memoryStatus; no "Queued files" echo is shown.
-                    self.last_message = IDLE_MESSAGE.into();
                 } else {
                     self.last_message = source_add_error_feedback(
                         self.locale,
