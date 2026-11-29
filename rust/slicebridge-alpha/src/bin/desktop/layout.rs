@@ -1511,8 +1511,8 @@ pub(super) fn render_window(
         }
     } else if running {
         converting_detail_text(locale, &batch)
-    } else if let Some((_, detail)) = terminal_activity
-        .filter(|_| view.last_message.starts_with("batch.start: "))
+    } else if let Some((_, detail)) =
+        terminal_activity.filter(|_| view.last_message.starts_with("batch.start: "))
     {
         // Replace only the obsolete start acknowledgement, not later errors
         // or an explicit reset of the activity line.
