@@ -348,7 +348,7 @@ mod tests {
         )
     }
 
-    fn code(result: Result<Value, CommandError>) -> &'static str {
+    fn code<T: std::fmt::Debug>(result: Result<T, CommandError>) -> &'static str {
         result.unwrap_err().code
     }
 

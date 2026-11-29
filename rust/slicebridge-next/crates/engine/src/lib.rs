@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 mod conversion;
 mod discovery;
+mod profile_resolve;
 mod profiles;
 
 #[derive(Debug, Serialize)]
@@ -166,6 +167,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: true,
         schema: schema::<profiles::CatalogInput>,
         run: profiles::catalog,
+    },
+    ToolSpec {
+        id: "profiles_resolve",
+        summary: "Resolve an explicit OEM profile inheritance chain with per-key provenance; compatibility not evaluated",
+        read_only: true,
+        schema: schema::<profile_resolve::ResolveInput>,
+        run: profile_resolve::resolve,
     },
     ToolSpec {
         id: "project_plan",
