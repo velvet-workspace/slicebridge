@@ -4,8 +4,8 @@ use gpui_kit::component::button::Button;
 use gpui_kit::*;
 use serde_json::Value;
 use slicecraft_native_ui::{
-    discover_installed_profiles, read_installed_catalog, read_machine_defaults, Action,
-    InstalledSelection, Selection, Workspace,
+    discover_installed_profiles, read_installed_catalog, read_machine_defaults,
+    suggest_destination, Action, InstalledSelection, Selection, Workspace,
 };
 use std::path::{Path, PathBuf};
 
@@ -204,6 +204,29 @@ impl InspectWindow {
         })
         .detach();
     }
+    fn suggest_output(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.workspace.request(Action::Plan).is_none() {
+            return;
+        }
+        let Some(source) = self.workspace.source().cloned() else {
+            return;
+        };
+        self.busy = true;
+        self.dialog_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { suggest_destination(&source) })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(path) => view.complete_selection(Selection::Destination, path, cx),
+                Err(e) => view.finish_dialog(Some(format!("{}: {}", e.code, e.message)), cx),
+            });
+        })
+        .detach();
+    }
+
     fn choose_destination(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.workspace.request(Action::Plan).is_none() {
             return;
@@ -815,7 +838,17 @@ impl Render for InspectWindow {
                     .disabled(busy || !can_plan)
                     .on_click(cx.listener(|v, _, _, cx| v.choose_destination(cx))),
                 l,
-            ));
+            ))
+            .child(
+                Button::new("suggest-output")
+                    .label(l.t("Suggest free name beside source", "הצעת שם פנוי ליד המקור"))
+                    .disabled(busy || !can_plan)
+                    .on_click(cx.listener(|v, _, _, cx| v.suggest_output(cx))),
+            )
+            .child(aligned(div().text_sm().text_color(rgb(MUTED)).child(l.t(
+                "Suggested names are previews, not reservations. Conversion refuses existing files.",
+                "שמות מוצעים אינם שמורים. ההמרה לא תדרוס קבצים קיימים.",
+            )), l));
         let actions = direction(div().flex().items_center().gap_2(), l)
             .child(
                 Button::new("plan")

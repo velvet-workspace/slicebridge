@@ -156,6 +156,33 @@ impl InstalledSelection {
     }
 }
 
+/// Ask the shared planner for a free destination beside the source.
+/// This is a preview, not a reservation or a write.
+pub fn suggest_destination(source: &std::path::Path) -> Result<PathBuf, CommandError> {
+    let directory = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let plan = call(
+        &Context::local(),
+        "project_output_plan",
+        json!({"sources":[source], "output_dir":directory, "target_slug":"converted"}),
+    )?;
+    let item = &plan["items"][0];
+    if item["status"] == "planned" {
+        if let Some(path) = item["destination"].as_str() {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    Err(CommandError {
+        code: "output_suggestion_unavailable",
+        message: item["error"]["message"]
+            .as_str()
+            .unwrap_or("No available output path returned by the shared planner")
+            .to_owned(),
+    })
+}
+
 #[derive(Default)]
 pub struct Workspace {
     source: Option<PathBuf>,
@@ -544,5 +571,51 @@ mod explicit_process_tests {
         assert_eq!(std::fs::read(&source).unwrap(), before);
         assert_eq!(std::fs::read(&path).unwrap(), manifest_before);
         println!("retained process-selection output: {}", dest.display());
+    }
+}
+
+#[cfg(test)]
+mod destination_suggestion_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed X-5-Series OEM profiles"]
+    fn suggested_destination_avoids_existing_file_and_converts() {
+        let found = discover_installed_profiles().unwrap();
+        let manifest = found["installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|i| i["manifests"].as_array().into_iter().flatten())
+            .find(|m| m["vendor"] == "X-5-Series")
+            .unwrap();
+        let manifest = PathBuf::from(manifest["path"].as_str().unwrap());
+        let defaults = read_machine_defaults(&manifest, "X-Plus 5 0.4 nozzle").unwrap();
+        let root =
+            std::env::temp_dir().join(format!("slicecraft-ui-suggestion-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("project.3mf");
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../tests/fixtures/bambu-one-color.3mf"),
+            &source,
+        )
+        .unwrap();
+        let before = std::fs::read(&source).unwrap();
+        let occupied = suggest_destination(&source).unwrap();
+        assert!(!occupied.exists());
+        std::fs::write(&occupied, b"existing file").unwrap();
+        let suggested = suggest_destination(&source).unwrap();
+        assert_ne!(suggested, occupied);
+        assert!(!suggested.exists());
+        let mut w = Workspace::default();
+        w.select(Selection::Source, source.clone());
+        w.select_installed(InstalledSelection::from_defaults(&defaults).unwrap());
+        w.select(Selection::Destination, suggested.clone());
+        let result = w.request(Action::Convert).unwrap().execute().unwrap();
+        assert_eq!(result["readback"]["slice_caches"], 0);
+        assert!(suggested.is_file());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"existing file");
+        println!("retained suggested output: {}", suggested.display());
     }
 }
