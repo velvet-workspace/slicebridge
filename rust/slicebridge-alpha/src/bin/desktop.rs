@@ -1241,7 +1241,81 @@ fn integrations_still_open(open: bool, developer_on: bool) -> bool {
     open && developer_on
 }
 
+// Stable app.js setRowVisible: hidden rows are unchecked, newly visible
+// rows start checked, and a continuously visible row keeps the user's choice.
+fn reconcile_ready_target_selection(
+    saved: &[String],
+    previous: &BTreeSet<String>,
+    next: &BTreeSet<String>,
+    selected: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let previously_visible: BTreeSet<_> =
+        desktop_printer_picker::selected_ready_legacy_rows(saved, previous)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+    desktop_printer_picker::selected_ready_legacy_rows(saved, next)
+        .into_iter()
+        .filter(|(id, _)| !previously_visible.contains(id) || selected.contains(*id))
+        .map(|(id, _)| id.to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod ready_target_selection_tests {
+    use super::reconcile_ready_target_selection;
+    use std::collections::BTreeSet;
+
+    fn set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn readiness_changes_preserve_visible_choices_and_check_new_rows() {
+        let saved = vec![
+            "snapmaker-u1".to_owned(),
+            "qidi-x-plus-5".to_owned(),
+            "flashforge-creator-5".to_owned(),
+        ];
+        let selected = reconcile_ready_target_selection(
+            &saved,
+            &set(&["u1", "qidi"]),
+            &set(&["u1", "c5", "cc2"]),
+            &set(&["qidi"]),
+        );
+        // U1 remains unchecked; QIDI is hidden; C5 is newly visible;
+        // CC2 is not in My Printers, so it cannot become selected.
+        assert_eq!(selected, set(&["c5"]));
+        assert_eq!(
+            reconcile_ready_target_selection(
+                &saved,
+                &set(&["u1", "c5", "cc2"]),
+                &set(&["u1", "qidi", "c5"]),
+                &selected,
+            ),
+            set(&["qidi", "c5"])
+        );
+    }
+
+    #[test]
+    fn unchanged_readiness_does_not_reset_manual_deselection() {
+        let saved = vec!["snapmaker-u1".to_owned()];
+        let ready = set(&["u1"]);
+        assert!(reconcile_ready_target_selection(&saved, &ready, &ready, &set(&[])).is_empty());
+    }
+}
+
 impl SliceBridgeWindow {
+    fn set_ready_oem_targets(&mut self, ready: BTreeSet<String>) {
+        self.selected_batch_targets = reconcile_ready_target_selection(
+            &self.printers_saved,
+            &self.ready_oem_targets,
+            &ready,
+            &self.selected_batch_targets,
+        );
+        self.ready_oem_targets = ready;
+    }
+
     fn new(registry: Registry, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1425,12 +1499,12 @@ impl SliceBridgeWindow {
                             source_revision_nozzle_update(&previous, &current)
                         {
                             view.source_nozzle = nozzle;
-                            view.ready_oem_targets =
-                                desktop_printer_settings_ui::ready_from_preferences(
-                                    &view.ready_profiles,
-                                    &view.settings_loaded,
-                                    view.source_nozzle.as_deref(),
-                                );
+                            let ready = desktop_printer_settings_ui::ready_from_preferences(
+                                &view.ready_profiles,
+                                &view.settings_loaded,
+                                view.source_nozzle.as_deref(),
+                            );
+                            view.set_ready_oem_targets(ready);
                             if changed {
                                 // External Registry selection has the same UI invalidation
                                 // semantics as a local source.select, including same-path.
@@ -1476,28 +1550,31 @@ impl SliceBridgeWindow {
             self.destination_source_revision = None;
             self.suppressed_source = None;
             self.source_nozzle = result["data"]["source_nozzle"].as_str().map(str::to_owned);
-            self.ready_oem_targets = desktop_printer_settings_ui::ready_from_preferences(
+            let ready = desktop_printer_settings_ui::ready_from_preferences(
                 &self.ready_profiles,
                 &self.settings_loaded,
                 self.source_nozzle.as_deref(),
             );
+            self.set_ready_oem_targets(ready);
         } else if name == "batch.clear" && result["ok"] == true {
             self.source_nozzle = None;
-            self.ready_oem_targets = desktop_printer_settings_ui::ready_from_preferences(
+            let ready = desktop_printer_settings_ui::ready_from_preferences(
                 &self.ready_profiles,
                 &self.settings_loaded,
                 None,
             );
+            self.set_ready_oem_targets(ready);
         } else if name == "batch.remove" && remove_reply_ok(&result) {
             self.suppressed_source = args["path"].as_str().map(str::to_owned);
             // Removing the active file makes the Registry clear the source; drop the source-tied state too.
             if self.commands.snapshot()["source"] != source_before {
                 self.source_nozzle = None;
-                self.ready_oem_targets = desktop_printer_settings_ui::ready_from_preferences(
+                let ready = desktop_printer_settings_ui::ready_from_preferences(
                     &self.ready_profiles,
                     &self.settings_loaded,
                     None,
                 );
+                self.set_ready_oem_targets(ready);
             }
         }
         // Any successful source change retires pending save dialogs. The
