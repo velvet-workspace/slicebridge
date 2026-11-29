@@ -3392,11 +3392,21 @@ mod makerworld_badge_tests {
         assert!(!subtitles.contains_key("a.3mf"));
         assert_eq!(origins.get("b.3mf"), Some(&true));
         assert_eq!(pending.get("b.3mf"), Some(&2));
-        assert_eq!(subtitles.get("b.3mf").map(String::as_str), Some("other size"));
+        assert_eq!(
+            subtitles.get("b.3mf").map(String::as_str),
+            Some("other size")
+        );
         let paths = owned(&["a.3mf", "b.3mf"]);
         let old_reply = json!({"ok":true,"data":{"a.3mf":{"kind":"makerworld","confidence":"high"}}});
         assert_eq!(
-            apply_origin_reply(&mut origins, &mut pending, &paths, &paths[..1], 1, &old_reply),
+            apply_origin_reply(
+                &mut origins,
+                &mut pending,
+                &paths,
+                &paths[..1],
+                1,
+                &old_reply,
+            ),
             0
         );
         assert_eq!(origin_lookup_plan(&paths, &mut origins), owned(&["a.3mf"]));
