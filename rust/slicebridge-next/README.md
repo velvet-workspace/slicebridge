@@ -1,6 +1,6 @@
-# SliceBridge Native rebuild experiment (Windows first)
+# SliceCraft (Windows-first native experiment)
 
-This isolated workspace starts the new, command-first architecture. The legacy
+SliceCraft is an independent side project inspired by the Craft family engineering approach; it is not an official Craft app. This isolated workspace uses a native, command-first architecture. See AGENTS.md for the project development doctrine. The legacy
 Go/Wails and GPUI Alpha source remains intact. Reuse the proven Rust 3MF library;
 do not reproduce the old Alpha's application state or UI handlers.
 
