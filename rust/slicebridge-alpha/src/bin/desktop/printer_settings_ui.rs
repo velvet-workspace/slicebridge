@@ -112,6 +112,18 @@ fn retain_valid_discovery(current: &mut Value, reply: &Value) {
     }
 }
 
+// A successful save or recovery may change preferences even when discovery
+// is temporarily unavailable. Recompute from the retained valid snapshot.
+fn ready_after_settings_change(
+    current: &mut Value,
+    discovery_reply: &Value,
+    settings: &Value,
+    source_nozzle: Option<&str>,
+) -> std::collections::BTreeSet<String> {
+    retain_valid_discovery(current, discovery_reply);
+    ready_from_preferences(current, settings, source_nozzle)
+}
+
 // Mirrors the source-locked Go guard in saveSettings: Auto nozzle cannot carry
 // a saved filament preset. Only used to show the localized reason before the
 // request; printer_settings::validate_for_save remains the authoritative check.
@@ -238,9 +250,9 @@ impl SliceBridgeWindow {
             // Echoed readback is the ground truth after atomic write.
             self.settings_loaded = reply["data"].clone();
             let fresh = self.commands.execute("profiles.discover", &json!({}));
-            retain_valid_discovery(&mut self.ready_profiles, &fresh);
-            let ready = ready_from_preferences(
-                &self.ready_profiles,
+            let ready = ready_after_settings_change(
+                &mut self.ready_profiles,
+                &fresh,
                 &self.settings_loaded,
                 self.source_nozzle.as_deref(),
             );
@@ -287,15 +299,13 @@ impl SliceBridgeWindow {
             message.push_str(&self.locale.text("backupSaved").replace("{path}", path));
         }
         let discovered = self.commands.execute("profiles.discover", &json!({}));
-        if discovered["ok"] == true {
-            self.ready_profiles = discovered["data"].clone();
-            let ready = ready_from_preferences(
-                &self.ready_profiles,
-                &reply["data"]["settings"],
-                self.source_nozzle.as_deref(),
-            );
-            self.set_ready_oem_targets(ready);
-        }
+        let ready = ready_after_settings_change(
+            &mut self.ready_profiles,
+            &discovered,
+            &reply["data"]["settings"],
+            self.source_nozzle.as_deref(),
+        );
+        self.set_ready_oem_targets(ready);
         self.open_settings(cx);
         self.last_message = message;
         cx.notify();
@@ -721,6 +731,31 @@ mod tests {
         }
         super::retain_valid_discovery(&mut current, &json!({"ok":true,"data":{"profiles":[]}}));
         assert!(super::ready_from_preferences(&current, &saved, None).is_empty());
+    }
+
+    #[test]
+    fn recovered_preferences_recompute_readiness_even_if_discovery_fails() {
+        let mut previous = slicebridge_alpha::printer_settings::defaults();
+        previous["printers"]["u1"]["nozzle"] = json!("0.6");
+        let recovered = slicebridge_alpha::printer_settings::defaults();
+        let mut current = json!({"profiles":[
+            {"target":"u1","nozzle":"0.4","ready":false},
+            {"target":"u1","nozzle":"0.6","ready":true},
+            {"target":"qidi","nozzle":"0.4","ready":true}
+        ]});
+        let before = current.clone();
+        assert!(super::ready_from_preferences(&current, &previous, None).contains("u1"));
+        for failed in [
+            json!({"ok":false,"error":"discovery failed"}),
+            json!({"ok":true,"data":null}),
+        ] {
+            let ready = super::ready_after_settings_change(&mut current, &failed, &recovered, None);
+            assert_eq!(current, before);
+            assert!(!ready.contains("u1"));
+            assert!(ready.contains("qidi"));
+        }
+        let empty = json!({"ok":true,"data":{"profiles":[]}});
+        assert!(super::ready_after_settings_change(&mut current, &empty, &recovered, None).is_empty());
     }
 
     #[test]
