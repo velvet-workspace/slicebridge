@@ -668,10 +668,40 @@ fn batch_terminal_activity(locale: Locale, batch: &Value) -> Option<(&'static st
     Some((key, detail))
 }
 
+// Queue and target changes reset the activity message without necessarily
+// clearing the retained Registry batch. Do not resurrect its old title.
+fn visible_batch_terminal_activity(
+    locale: Locale,
+    batch: &Value,
+    last_message: &str,
+) -> Option<(&'static str, String)> {
+    if last_message.starts_with("No UI action yet") {
+        return None;
+    }
+    batch_terminal_activity(locale, batch)
+}
+
 #[cfg(test)]
 mod batch_terminal_activity_tests {
-    use super::{batch_terminal_activity, label, Locale};
+    use super::{
+        batch_terminal_activity, label, visible_batch_terminal_activity, Locale, IDLE_MESSAGE,
+    };
     use serde_json::json;
+
+    #[test]
+    fn reset_message_hides_old_batch_activity_without_clearing_results() {
+        for locale in [Locale::En, Locale::He] {
+            let batch = json!({"phase":"completed","completed":1,
+                "successes":2,"failures":1});
+            assert_eq!(
+                visible_batch_terminal_activity(locale, &batch, "batch.start: accepted")
+                    .map(|(key, _)| key),
+                Some("partialFinished")
+            );
+            assert!(visible_batch_terminal_activity(locale, &batch, IDLE_MESSAGE).is_none());
+            assert_eq!(batch["successes"], 2);
+        }
+    }
 
     #[test]
     fn terminal_activity_matches_stable_bilingual_outcomes() {
@@ -1480,7 +1510,7 @@ pub(super) fn render_window(
         .child(left_column)
         .child(result_panel);
 
-    let terminal_activity = batch_terminal_activity(locale, &batch);
+    let terminal_activity = visible_batch_terminal_activity(locale, &batch, &view.last_message);
     let activity_text = if running {
         label(locale, "converting")
     } else if let Some((key, _)) = single_status {
