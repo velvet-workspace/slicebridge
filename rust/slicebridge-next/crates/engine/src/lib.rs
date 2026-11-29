@@ -9,6 +9,7 @@ mod conversion;
 mod discovery;
 mod profile_resolve;
 mod profiles;
+mod source_details;
 
 #[derive(Debug, Serialize)]
 pub struct CommandError {
@@ -135,6 +136,20 @@ fn inspect(ctx: &Context, value: Value) -> Result<Value, CommandError> {
     }))
 }
 
+fn inspect_details(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: InspectInput = decode(value)?;
+    let path = ctx.read_file(&input.source)?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"))
+    {
+        return Err(error("invalid_input", "Expected a .3mf file"));
+    }
+    let details =
+        source_details::inspect_source(&path).map_err(|e| error("inspection_failed", e))?;
+    serde_json::to_value(details).map_err(|e| error("serialization_failed", e.to_string()))
+}
+
 fn list(_: &Context, value: Value) -> Result<Value, CommandError> {
     let _: Empty = decode(value)?;
     Ok(json!(tools()))
@@ -154,6 +169,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: true,
         schema: schema::<InspectInput>,
         run: inspect,
+    },
+    ToolSpec {
+        id: "project_source_details",
+        summary: "Inspect normalized source plate, material and nozzle metadata; no target compatibility or measured usage implied",
+        read_only: true,
+        schema: schema::<InspectInput>,
+        run: inspect_details,
     },
     ToolSpec {
         id: "slicers_discover",
