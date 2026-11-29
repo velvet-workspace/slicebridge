@@ -4,6 +4,7 @@ use schemars::{schema_for, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+mod conversion;
 
 #[derive(Debug, Serialize)]
 pub struct CommandError {
@@ -20,11 +21,15 @@ fn error(code: &'static str, message: impl Into<String>) -> CommandError {
 
 pub struct Context {
     read_root: Option<PathBuf>,
+    write_root: Option<PathBuf>,
 }
 
 impl Context {
     pub fn local() -> Self {
-        Self { read_root: None }
+        Self {
+            read_root: None,
+            write_root: None,
+        }
     }
 
     pub fn confined(read_root: &Path, write_root: &Path) -> Result<Self, CommandError> {
@@ -38,10 +43,10 @@ impl Context {
             Ok(path)
         }
         let read_root = directory(read_root)?;
-        // Require an explicit write scope at MCP entry even before write commands exist.
-        let _write_root = directory(write_root)?;
+        let write_root = directory(write_root)?;
         Ok(Self {
             read_root: Some(read_root),
+            write_root: Some(write_root),
         })
     }
 
@@ -146,6 +151,20 @@ static REGISTRY: &[ToolSpec] = &[
         schema: schema::<InspectInput>,
         run: inspect,
     },
+    ToolSpec {
+        id: "project_plan",
+        summary: "Validate a source and explicit resolved OEM profile bundle without writing files",
+        read_only: true,
+        schema: schema::<conversion::PlanInput>,
+        run: conversion::plan,
+    },
+    ToolSpec {
+        id: "project_convert",
+        summary: "Create a new editable 3MF with a resolved OEM bundle; no overwrite, slicing or printing",
+        read_only: false,
+        schema: schema::<conversion::ConvertInput>,
+        run: conversion::convert,
+    },
 ];
 
 pub fn tools() -> Vec<Value> {
@@ -155,7 +174,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "name": spec.id, "description": spec.summary,
                 "inputSchema": (spec.schema)(),
-                "annotations": { "readOnlyHint": spec.read_only }
+                "annotations": { "readOnlyHint": spec.read_only, "destructiveHint": false }
             })
         })
         .collect()

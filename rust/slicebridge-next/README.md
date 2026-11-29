@@ -11,9 +11,17 @@ desktop crate must depend on the engine, never the reverse.
 Design references: Craft Anything AGENTS.md and docs/extending.md, and
 craft-contrib RFC-0052. Architectural inspiration only, not imported code.
 
-Initial implementation: commands_list and project_inspect. Conversion,
-target/material discovery, shared session/progress and GPUI are not yet
-implemented here. The new workspace does not replace the stable app.
+Registered commands: commands_list, project_inspect, project_plan and
+project_convert. Plan and convert accept an explicit previously resolved OEM
+profile bundle path, validated against the source by the existing Rust engine.
+The new product does not yet resolve installed profiles itself or offer
+material overrides; the smoke test uses the frozen read-only OEM resolver only
+to produce a real profile fixture, not as a runtime dependency.
+Conversion produces a new 3MF, never overwrites the source or output, and
+does not slice or print. Shared state, progress/cancel, installed profile
+discovery and GPUI remain open. The new workspace does not replace the stable app.
 
-Windows: cargo test --workspace; cargo run -p slicebridge-next-cli -- commands.
-MCP requires explicit automation read/write roots; only reads are currently exposed.
+Windows: cargo test --workspace; cargo build --workspace; python smoke_windows.py.
+For a real installed OEM profile conversion smoke: python smoke_conversion_windows.py.
+MCP requires explicit automation read/write roots; source and bundle reads
+and destination creation are confined to these roots.
