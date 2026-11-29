@@ -79,7 +79,7 @@ fn io_rejection(error: std::io::Error) -> Rejection {
 }
 
 #[cfg(windows)]
-fn lexically_within(path: &Path, root: &Path) -> bool {
+pub(super) fn lexically_within(path: &Path, root: &Path) -> bool {
     use std::{ffi::OsStr, path::Prefix};
     fn parts(path: &Path) -> Option<(u8, Vec<&OsStr>)> {
         let mut components = path.components();
@@ -115,7 +115,7 @@ fn lexically_within(path: &Path, root: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn lexically_within(path: &Path, root: &Path) -> bool {
+pub(super) fn lexically_within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 

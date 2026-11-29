@@ -149,10 +149,15 @@ fn is_reserved_device(base: &str) -> bool {
         })
 }
 
-fn existing_output_dir(path: &Path) -> Result<PathBuf, PlanError> {
+fn existing_output_dir(
+    path: &Path,
+    authorize: &impl Fn(&Path, bool) -> Result<(), PlanError>,
+) -> Result<PathBuf, PlanError> {
+    authorize(path, false)?;
     let dir = path
         .canonicalize()
         .map_err(|e| failure("invalid_output_dir", e.to_string()))?;
+    authorize(&dir, true)?;
     if !dir.is_dir() {
         return Err(failure(
             "invalid_output_dir",
@@ -169,13 +174,17 @@ struct Source {
 
 /// Checks one selected source with bounded metadata reads only. The extension
 /// is tested before any I/O so an obviously wrong path costs nothing.
-fn inspect_source(path: &Path) -> Result<Source, PlanError> {
+fn inspect_source(
+    path: &Path,
+    authorize: &impl Fn(&Path, bool) -> Result<(), PlanError>,
+) -> Result<Source, PlanError> {
     if !path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("3mf"))
     {
         return Err(failure("source_wrong_extension", "Expected a .3mf source"));
     }
+    authorize(path, false)?;
     let canonical = path.canonicalize().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             failure("source_missing", "Source does not exist")
@@ -183,6 +192,7 @@ fn inspect_source(path: &Path) -> Result<Source, PlanError> {
             failure("source_unreadable", e.to_string())
         }
     })?;
+    authorize(&canonical, true)?;
     if !canonical
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"))
@@ -271,6 +281,17 @@ fn plan_one(
 /// (slug, list size, output directory) are `Err`; per-source problems become
 /// `Rejected` receipts so the rest of the batch still gets a plan.
 pub fn plan_outputs(input: &OutputPlanInput) -> Result<OutputPlan, PlanError> {
+    plan_outputs_checked(input, &|_, _| Ok(()), &|_, _| Ok(()))
+}
+
+/// Check each requested path before filesystem access and its canonical
+/// resolution before metadata or destination-name probes. The boolean is true
+/// for the canonical path. Checks are snapshots, not a race-proof sandbox.
+pub fn plan_outputs_checked(
+    input: &OutputPlanInput,
+    authorize_source: &impl Fn(&Path, bool) -> Result<(), PlanError>,
+    authorize_output: &impl Fn(&Path, bool) -> Result<(), PlanError>,
+) -> Result<OutputPlan, PlanError> {
     validate_target_slug(&input.target_slug)?;
     if input.sources.is_empty() || input.sources.len() > MAX_SOURCES {
         return Err(failure(
@@ -278,9 +299,12 @@ pub fn plan_outputs(input: &OutputPlanInput) -> Result<OutputPlan, PlanError> {
             format!("Expected 1 to {MAX_SOURCES} sources"),
         ));
     }
-    let output_dir = existing_output_dir(&input.output_dir)?;
-    let inspected: Vec<Result<Source, PlanError>> =
-        input.sources.iter().map(|p| inspect_source(p)).collect();
+    let output_dir = existing_output_dir(&input.output_dir, authorize_output)?;
+    let inspected: Vec<Result<Source, PlanError>> = input
+        .sources
+        .iter()
+        .map(|p| inspect_source(p, authorize_source))
+        .collect();
 
     // Reserve every valid source identity before planning, so no output may alias
     // a selected source even when that source appears later in the list.

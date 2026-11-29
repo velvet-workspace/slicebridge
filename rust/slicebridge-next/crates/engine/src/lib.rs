@@ -5,10 +5,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 mod batch;
+pub use batch::{convert_batch_controlled, BatchControl};
 mod conversion;
 mod discovery;
 mod intake;
 pub mod job_state;
+mod output_plan;
 pub mod preferences;
 mod profile_compatibility;
 mod profile_resolve;
@@ -173,6 +175,68 @@ fn intake_sources(ctx: &Context, value: Value) -> Result<Value, CommandError> {
     serde_json::to_value(result).map_err(|e| error("serialization_failed", e.to_string()))
 }
 
+fn output_plan_scope(
+    path: &Path,
+    root: Option<&Path>,
+    canonical: bool,
+    code: &'static str,
+) -> Result<(), output_plan::PlanError> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let invalid_component = path.components().any(|c| match c {
+        std::path::Component::Normal(name) => name.to_string_lossy().contains(':'),
+        std::path::Component::ParentDir | std::path::Component::CurDir => true,
+        _ => false,
+    });
+    let allowed = !invalid_component
+        && if canonical {
+            path.starts_with(root)
+        } else {
+            intake::lexically_within(path, root)
+        };
+    if !allowed {
+        return Err(output_plan::PlanError {
+            code,
+            message: "Path is outside the authorized automation root or has invalid components"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+fn output_plan_preview(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: output_plan::OutputPlanInput = decode(value)?;
+    // Source metadata requires the read scope. Existence checks for planned
+    // destinations are limited to the authorized write scope; no directory
+    // listing or content reads. Disjoint read/write roots remain supported.
+    let plan = if ctx.read_root.is_none() && ctx.write_root.is_none() {
+        output_plan::plan_outputs(&input)
+    } else {
+        output_plan::plan_outputs_checked(
+            &input,
+            &|path, canonical| {
+                output_plan_scope(
+                    path,
+                    ctx.read_root.as_deref(),
+                    canonical,
+                    "outside_read_root",
+                )
+            },
+            &|path, canonical| {
+                output_plan_scope(
+                    path,
+                    ctx.write_root.as_deref(),
+                    canonical,
+                    "outside_write_root",
+                )
+            },
+        )
+    }
+    .map_err(|e| error(e.code, e.message))?;
+    serde_json::to_value(plan).map_err(|e| error("serialization_failed", e.to_string()))
+}
+
 fn list(_: &Context, value: Value) -> Result<Value, CommandError> {
     let _: Empty = decode(value)?;
     Ok(json!(tools()))
@@ -248,6 +312,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: true,
         schema: schema::<intake::IntakeInput>,
         run: intake_sources,
+    },
+    ToolSpec {
+        id: "project_output_plan",
+        summary: "Preview unique 3MF output names for selected sources in an existing authorized output directory; no files created or reserved",
+        read_only: true,
+        schema: schema::<output_plan::OutputPlanInput>,
+        run: output_plan_preview,
     },
     ToolSpec {
         id: "project_plan",
