@@ -10,8 +10,11 @@ mod discovery;
 mod intake;
 pub mod job_state;
 pub mod preferences;
+mod profile_compatibility;
 mod profile_resolve;
 mod profiles;
+mod qidi_bundle;
+mod qidi_commands;
 mod settings_commands;
 mod source_details;
 
@@ -217,6 +220,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: true,
         schema: schema::<profile_resolve::ResolveInput>,
         run: profile_resolve::resolve,
+    },
+    ToolSpec {
+        id: "profiles_assemble_qidi",
+        summary: "Resolve explicit installed QIDI X-Plus 5 profiles and assemble the existing native bundle; no source conversion or import acceptance implied",
+        read_only: true,
+        schema: schema::<qidi_commands::QidiInput>,
+        run: qidi_commands::assemble,
     },
     ToolSpec {
         id: "settings_load",
