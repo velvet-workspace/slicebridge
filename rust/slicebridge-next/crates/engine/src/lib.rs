@@ -5,6 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 mod conversion;
+mod profiles;
 
 #[derive(Debug, Serialize)]
 pub struct CommandError {
@@ -150,6 +151,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: true,
         schema: schema::<InspectInput>,
         run: inspect,
+    },
+    ToolSpec {
+        id: "profiles_catalog",
+        summary: "Read a vendor OEM manifest and list declared profiles; compatibility is not validated",
+        read_only: true,
+        schema: schema::<profiles::CatalogInput>,
+        run: profiles::catalog,
     },
     ToolSpec {
         id: "project_plan",
