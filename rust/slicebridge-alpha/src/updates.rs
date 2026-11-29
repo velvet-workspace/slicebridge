@@ -315,7 +315,37 @@ fn github_cli() -> Option<PathBuf> {
     {
         candidates.push(PathBuf::from("/usr/bin/gh"));
     }
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .or_else(|| std::env::var_os("PATH").and_then(|path| github_cli_from_path(&path)))
+}
+
+// The stable Go locator falls back to exec.LookPath("gh") after its known
+// install locations. Respect the configured absolute PATH entries without
+// invoking a shell or searching the implicit current working directory.
+fn github_cli_from_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let executable = if cfg!(windows) { "gh.exe" } else { "gh" };
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(executable))
+        .find(|candidate| {
+            let Ok(metadata) = candidate.metadata() else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
 }
 
 fn fetch_authenticated() -> Result<Vec<u8>, String> {
@@ -361,6 +391,41 @@ pub fn check_installed() -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_path_finds_cli_after_missing_or_non_executable_entries() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "slicebridge-gh-path-{}-{}",
+            std::process::id(),
+            unique.as_nanos()
+        ));
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let executable = if cfg!(windows) { "gh.exe" } else { "gh" };
+        let expected = second.join(executable);
+        fs::write(&expected, b"locator fixture only").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_executable = first.join(executable);
+            fs::write(&non_executable, b"not executable").unwrap();
+            fs::set_permissions(&non_executable, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&expected, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(first.join(executable)).unwrap();
+        let path = std::env::join_paths([PathBuf::from("."), first, second]).unwrap();
+        let found = github_cli_from_path(&path);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(found, Some(expected));
+        assert_eq!(github_cli_from_path(std::ffi::OsStr::new(".")), None);
+    }
 
     #[test]
     fn native_version_and_repo_endpoints_are_source_locked() {
