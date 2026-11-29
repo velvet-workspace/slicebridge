@@ -24,9 +24,7 @@ Discover the current command set and schemas using the engine registry
 (`commands_list`). Fresh installed QIDI OEM resolution and direct plan/convert
 with CLI/MCP equivalence were verified at experimental commit c7e4f5c;
 Anycubic discovery, resolution and default selection were also verified.
-Shared-path Anycubic conversion and editable native slicer reopening remain
-acceptance gaps. The earlier retained-bundle smoke remains a useful regression,
-not a requirement for a new separate vendor implementation.
+Anycubic was a previously absent slicer installed only to verify generic OEM discovery and original profile ingestion. Existing evidence is reused; no separate conversion milestone, exhaustive family matrix or product gate is required. Continue shared conversion and native reopening work for the product, with focused regressions only for real gaps.
 Conversion creates a new editable 3MF without overwriting the source or output.
 It does not slice or print; this workspace does not replace the stable app.
 
