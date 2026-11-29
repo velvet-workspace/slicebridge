@@ -4,6 +4,7 @@ use schemars::{schema_for, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+mod batch;
 mod conversion;
 mod discovery;
 mod profile_resolve;
@@ -188,6 +189,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: false,
         schema: schema::<conversion::ConvertInput>,
         run: conversion::convert,
+    },
+    ToolSpec {
+        id: "project_convert_batch",
+        summary: "Convert 1 to 200 editable 3MF projects with ordered per-file receipts; no overwrite, slicing or printing",
+        read_only: false,
+        schema: schema::<batch::BatchInput>,
+        run: batch::convert_batch,
     },
 ];
 

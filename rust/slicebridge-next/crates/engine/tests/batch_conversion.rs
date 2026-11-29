@@ -1,5 +1,4 @@
-//! Candidate module tests, intentionally outside registry wiring until the
-//! integration owner registers the command. Uses the real engine dispatcher.
+//! Batch acceptance through the registered engine command.
 use serde_json::{json, Value};
 use slicebridge_next_engine::{call, CommandError, Context};
 use std::{
@@ -7,8 +6,9 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
-#[path = "../src/batch.rs"]
-mod batch;
+fn batch_call(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    call(ctx, "project_convert_batch", value)
+}
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -44,7 +44,7 @@ fn duplicate_windows_destinations_fail_before_any_conversion() {
     let bundle = dir.path("missing.json");
     let a = dir.path("output.3mf");
     let b = dir.path("OUTPUT.3MF");
-    let result = batch::convert_batch(
+    let result = batch_call(
         &Context::local(),
         json!({"items":[
             item(&source,&bundle,&a),item(&source,&bundle,&b)
@@ -64,7 +64,7 @@ fn failed_items_preserve_existing_outputs_and_order() {
     let bundle = dir.path("missing.json");
     fs::write(&existing, b"retain").unwrap();
     let ctx = Context::confined(&dir.0, &dir.0).unwrap();
-    let result = batch::convert_batch(
+    let result = batch_call(
         &ctx,
         json!({"items":[
             item(&source,&bundle,&existing),item(&source,&bundle,&missing)
@@ -93,7 +93,7 @@ fn oversized_batch_is_rejected_without_writes() {
             )
         })
         .collect();
-    let error = batch::convert_batch(&Context::local(), json!({"items":items})).unwrap_err();
+    let error = batch_call(&Context::local(), json!({"items":items})).unwrap_err();
     assert_eq!(error.code, "invalid_batch_size");
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
 }
@@ -120,7 +120,7 @@ fn mixed_batch_with_explicit_oem_fixture() {
     let before = fs::read(&src).unwrap();
     let profile_before = fs::read(&profile).unwrap();
     let ctx = Context::confined(&dir.0, &dir.0).unwrap();
-    let output = batch::convert_batch(
+    let output = batch_call(
         &ctx,
         json!({"items":[
             item(&src,&profile,&first),item(&missing,&profile,&failed),
