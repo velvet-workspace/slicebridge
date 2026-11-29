@@ -38,6 +38,62 @@ fn queue_display_paths(status: &Value, suppressed_source: Option<&str>) -> Vec<S
         .collect()
 }
 
+// Stable app.js addFiles retains the current queue order and appends only
+// newly collected paths. The frontend deduplicates case-insensitively on every OS.
+fn append_queue_files(
+    mut existing: Vec<PathBuf>,
+    incoming: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut known: BTreeSet<String> = existing
+        .iter()
+        .map(|path| path.to_string_lossy().to_lowercase())
+        .collect();
+    for path in incoming {
+        if known.insert(path.to_string_lossy().to_lowercase()) {
+            if existing.len() >= 200 {
+                return Err("You can queue a maximum of 200 3MF files".into());
+            }
+            existing.push(path);
+        }
+    }
+    Ok(existing)
+}
+
+#[cfg(test)]
+mod append_queue_files_tests {
+    use super::append_queue_files;
+    use std::path::PathBuf;
+
+    #[test]
+    fn existing_order_survives_later_sorted_intake_and_case_duplicate() {
+        let existing = vec![PathBuf::from("z.3mf"), PathBuf::from("m.3mf")];
+        let incoming = vec![
+            PathBuf::from("a.3mf"),
+            PathBuf::from("M.3MF"),
+            PathBuf::from("y.3mf"),
+        ];
+        assert_eq!(
+            append_queue_files(existing, incoming).unwrap(),
+            ["z.3mf", "m.3mf", "a.3mf", "y.3mf"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn duplicate_selection_at_capacity_is_allowed_but_new_source_is_not() {
+        let existing: Vec<PathBuf> = (0..200)
+            .map(|index| PathBuf::from(format!("{index}.3mf")))
+            .collect();
+        assert_eq!(
+            append_queue_files(existing.clone(), vec![PathBuf::from("0.3MF")]).unwrap(),
+            existing
+        );
+        assert!(append_queue_files(existing, vec![PathBuf::from("new.3mf")]).is_err());
+    }
+}
+
 // A reselected folder contains file cache keys, not the folder path itself.
 // Match path components (not string prefixes), so /parts does not match /parts-old.
 fn selected_queue_file_needs_refresh(file: &Path, selections: &[PathBuf]) -> bool {
@@ -1930,13 +1986,19 @@ impl SliceBridgeWindow {
             return;
         }
         let selected = paths.clone();
-        let mut existing: Vec<PathBuf> =
-            queue_display_paths(&snap, self.suppressed_source.as_deref())
-                .into_iter()
-                .map(PathBuf::from)
-                .collect();
-        existing.extend(paths);
-        match collect_source_files(existing) {
+        let existing: Vec<PathBuf> = queue_display_paths(&snap, self.suppressed_source.as_deref())
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        // Collect only the new selection, just as Go's picker does. Sorting
+        // the combined list would reorder previously queued conversions.
+        let combined = collect_source_files(paths).and_then(|incoming| {
+            if incoming.is_empty() {
+                return Ok(Vec::new());
+            }
+            append_queue_files(existing, incoming)
+        });
+        match combined {
             Ok(files) if !files.is_empty() => {
                 let encoded: Vec<String> = files
                     .iter()
@@ -1978,9 +2040,8 @@ impl SliceBridgeWindow {
                     );
                 }
             }
-            Ok(_) => {
-                self.last_message = self.locale.text("queueEmpty");
-            }
+            // Stable addFiles returns immediately on an empty selection.
+            Ok(_) => return,
             Err(error) => {
                 self.last_message = source_add_error_feedback(self.locale, &error);
             }
