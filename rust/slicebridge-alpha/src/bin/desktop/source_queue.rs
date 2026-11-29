@@ -329,10 +329,7 @@ mod tests {
         }
         let result = collect_source_files(vec![dir.clone()]);
         fs::remove_dir_all(dir).unwrap();
-        assert_eq!(
-            result.unwrap_err(),
-            "a maximum of 200 projects may be queued"
-        );
+        assert_eq!(result.unwrap_err(), "a maximum of 200 projects may be queued");
     }
 
     #[test]
