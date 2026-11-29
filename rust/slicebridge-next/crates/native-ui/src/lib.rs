@@ -1,0 +1,234 @@
+//! UI-facing request state. Business operations remain in the shared engine.
+use serde_json::{json, Value};
+use slicebridge_next_engine::{call, CommandError, Context};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Inspect,
+    Plan,
+    Convert,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Selection {
+    Source,
+    Bundle,
+    Destination,
+}
+
+#[derive(Debug)]
+pub struct Request {
+    action: Action,
+    source: PathBuf,
+    bundle: Option<PathBuf>,
+    destination: Option<PathBuf>,
+}
+
+impl Request {
+    pub fn execute(self) -> Result<Value, CommandError> {
+        let (id, args) = match self.action {
+            Action::Inspect => ("project_inspect", json!({"source": self.source})),
+            Action::Plan => (
+                "project_plan",
+                json!({"source": self.source, "bundle": self.bundle}),
+            ),
+            Action::Convert => (
+                "project_convert",
+                json!({"source": self.source, "bundle": self.bundle, "destination": self.destination}),
+            ),
+        };
+        call(&Context::local(), id, args)
+    }
+}
+
+#[derive(Default)]
+pub struct Workspace {
+    source: Option<PathBuf>,
+    bundle: Option<PathBuf>,
+    destination: Option<PathBuf>,
+    pub feedback: Option<(Action, Result<Value, CommandError>)>,
+}
+
+impl Workspace {
+    pub fn source(&self) -> Option<&PathBuf> {
+        self.source.as_ref()
+    }
+    pub fn bundle(&self) -> Option<&PathBuf> {
+        self.bundle.as_ref()
+    }
+    pub fn destination(&self) -> Option<&PathBuf> {
+        self.destination.as_ref()
+    }
+
+    pub fn select(&mut self, selection: Selection, path: PathBuf) {
+        match selection {
+            Selection::Source => {
+                self.source = Some(path);
+                self.destination = None;
+            }
+            Selection::Bundle => {
+                self.bundle = Some(path);
+                self.destination = None;
+            }
+            Selection::Destination => {
+                self.destination = Some(path);
+                if matches!(self.feedback.as_ref(), Some((Action::Convert, _))) {
+                    self.feedback = None;
+                }
+                return;
+            }
+        }
+        self.feedback = None;
+    }
+
+    pub fn request(&self, action: Action) -> Option<Request> {
+        let source = self.source.clone()?;
+        let bundle = match action {
+            Action::Inspect => None,
+            _ => Some(self.bundle.clone()?),
+        };
+        let destination = match action {
+            Action::Convert => Some(self.destination.clone()?),
+            _ => None,
+        };
+        Some(Request {
+            action,
+            source,
+            bundle,
+            destination,
+        })
+    }
+
+    pub fn finish(&mut self, action: Action, result: Result<Value, CommandError>) {
+        self.feedback = Some((action, result));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn source_fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf")
+            .canonicalize()
+            .unwrap()
+    }
+
+    #[test]
+    fn selecting_new_input_invalidates_old_destination_and_feedback() {
+        let mut w = Workspace::default();
+        w.select(Selection::Source, source_fixture());
+        let inspected = w.request(Action::Inspect).unwrap().execute().unwrap();
+        assert_eq!(inspected["triangles"], 4);
+        w.finish(Action::Inspect, Ok(inspected));
+        w.select(Selection::Bundle, PathBuf::from("first.json"));
+        assert!(w.feedback.is_none());
+        w.select(Selection::Destination, PathBuf::from("first.3mf"));
+        assert!(w.request(Action::Convert).is_some());
+        w.select(Selection::Bundle, PathBuf::from("next.json"));
+        assert!(w.destination().is_none() && w.request(Action::Convert).is_none());
+        w.select(Selection::Destination, PathBuf::from("next.3mf"));
+        w.select(Selection::Source, PathBuf::from("next-source.3mf"));
+        assert!(w.destination().is_none() && w.request(Action::Convert).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly supplied resolved real OEM test bundle"]
+    fn actual_ui_requests_plan_convert_readback_and_refuse_overwrite() {
+        let fixture = source_fixture();
+        let bundle = PathBuf::from(
+            std::env::var_os("SLICECRAFT_UI_SMOKE_BUNDLE").expect("real resolved bundle"),
+        );
+        let root = std::env::temp_dir().join(format!("slicecraft-ui-smoke-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.3mf");
+        fs::copy(&fixture, &source).unwrap();
+        let before = fs::read(&source).unwrap();
+        let bundle_before = fs::read(&bundle).unwrap();
+        let destination = root.join("converted.3mf");
+        let mut w = Workspace::default();
+        assert!(w.request(Action::Plan).is_none());
+        w.select(Selection::Source, source.clone());
+        let inspect = w.request(Action::Inspect).unwrap().execute().unwrap();
+        w.select(Selection::Bundle, bundle.clone());
+        let plan = w.request(Action::Plan).unwrap().execute().unwrap();
+        assert_eq!(plan["validation"]["validated_source"], true);
+        w.finish(Action::Plan, Ok(plan.clone()));
+        w.select(Selection::Destination, destination.clone());
+        assert!(matches!(w.feedback.as_ref(), Some((Action::Plan, Ok(_)))));
+        let result = w.request(Action::Convert).unwrap().execute().unwrap();
+        w.finish(Action::Convert, Ok(result.clone()));
+        w.select(Selection::Destination, root.join("other.3mf"));
+        assert!(w.feedback.is_none());
+        w.select(Selection::Destination, destination.clone());
+        assert_eq!(result["readback"]["triangles"], inspect["triangles"]);
+        assert_eq!(result["readback"]["slice_caches"], 0);
+        assert!(destination.is_file());
+        let output = fs::read(&destination).unwrap();
+        assert_eq!(
+            w.request(Action::Convert)
+                .unwrap()
+                .execute()
+                .unwrap_err()
+                .code,
+            "destination_exists"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), output);
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&bundle).unwrap(), bundle_before);
+        println!("validated printer={} nozzle={} triangles={} caches=0; source and bundle unchanged; overwrite refused",
+            plan["validation"]["printer"], plan["nozzle"], result["readback"]["triangles"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+pub fn discover_installed_profiles() -> Result<Value, CommandError> {
+    call(&Context::local(), "slicers_discover", json!({}))
+}
+pub fn read_installed_catalog(manifest: &std::path::Path) -> Result<Value, CommandError> {
+    call(
+        &Context::local(),
+        "profiles_catalog",
+        json!({"manifest":manifest}),
+    )
+}
+pub fn read_machine_defaults(
+    manifest: &std::path::Path,
+    machine: &str,
+) -> Result<Value, CommandError> {
+    call(
+        &Context::local(),
+        "profiles_defaults",
+        json!({"manifest":manifest,"machine":machine}),
+    )
+}
+
+#[cfg(test)]
+mod installed_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed OEM profiles"]
+    fn installed_catalog_and_defaults() {
+        let found = discover_installed_profiles().unwrap();
+        for install in found["installations"].as_array().unwrap() {
+            for manifest in install["manifests"].as_array().unwrap() {
+                let path = PathBuf::from(manifest["path"].as_str().unwrap());
+                let catalog = read_installed_catalog(&path).unwrap();
+                assert_eq!(catalog["counts"], manifest["counts"]);
+                for machine in catalog["machines"].as_array().unwrap() {
+                    let name = machine["name"].as_str().unwrap();
+                    if let Ok(defaults) = read_machine_defaults(&path, name) {
+                        assert_eq!(defaults["machine"], name);
+                        assert_eq!(defaults["conversion_readiness"], "not_validated");
+                        println!("installed OEM: {} / {}", catalog["vendor"], name);
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("no installed machine defaults resolved");
+    }
+}

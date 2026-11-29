@@ -1,0 +1,687 @@
+//! Native project conversion workbench; all domain logic remains in the engine.
+use gpui_kit::base::Disableable;
+use gpui_kit::component::button::Button;
+use gpui_kit::*;
+use serde_json::Value;
+use slicecraft_native_ui::{
+    discover_installed_profiles, read_installed_catalog, read_machine_defaults, Action, Selection,
+    Workspace,
+};
+use std::path::{Path, PathBuf};
+
+const BG: u32 = 0xf4f6f9;
+const PANEL: u32 = 0xffffff;
+const INK: u32 = 0x18232f;
+const MUTED: u32 = 0x4f6174;
+const STROKE: u32 = 0xd2dce7;
+const ERROR: u32 = 0x9b2424;
+
+#[derive(Clone, Copy, Default)]
+enum Language {
+    #[default]
+    En,
+    He,
+}
+impl Language {
+    fn rtl(self) -> bool {
+        matches!(self, Self::He)
+    }
+    fn t(self, en: &'static str, he: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::He => he,
+        }
+    }
+}
+
+#[derive(Default)]
+struct InspectWindow {
+    workspace: Workspace,
+    busy: bool,
+    active: Option<Action>,
+    dialog_error: Option<String>,
+    language: Language,
+    installed: Option<Value>,
+    catalog: Option<(PathBuf, Value)>,
+    defaults: Option<Value>,
+    catalog_page: usize,
+}
+
+impl InspectWindow {
+    fn discover_profiles(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        self.installed = None;
+        self.catalog = None;
+        self.defaults = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { discover_installed_profiles() })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                match result {
+                    Ok(data) => v.installed = Some(data),
+                    Err(e) => v.dialog_error = Some(format!("{}: {}", e.code, e.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_catalog(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        self.catalog = None;
+        self.defaults = None;
+        self.catalog_page = 0;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (path, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = read_installed_catalog(&path);
+                    (path, result)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                match result {
+                    Ok(data) => v.catalog = Some((path, data)),
+                    Err(e) => v.dialog_error = Some(format!("{}: {}", e.code, e.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_machine(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some((path, _)) = &self.catalog else {
+            return;
+        };
+        let path = path.clone();
+        self.busy = true;
+        self.dialog_error = None;
+        self.defaults = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { read_machine_defaults(&path, &name) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                match result {
+                    Ok(data) => v.defaults = Some(data),
+                    Err(e) => v.dialog_error = Some(format!("{}: {}", e.code, e.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn complete_selection(&mut self, selection: Selection, path: PathBuf, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.workspace.select(selection, path);
+        self.dialog_error = None;
+        if matches!(selection, Selection::Source) {
+            self.run(Action::Inspect, cx);
+        }
+        cx.notify();
+    }
+    fn finish_dialog(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.dialog_error = error;
+        cx.notify();
+    }
+    fn choose(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let lang = self.language;
+        let title = match selection {
+            Selection::Source => lang.t("Choose an editable 3MF project", "בחירת פרויקט 3MF עריך"),
+            Selection::Bundle => lang.t(
+                "Choose a resolved OEM profile bundle (JSON)",
+                "בחירת חבילת פרופילים פתורה (JSON)",
+            ),
+            Selection::Destination => return,
+        };
+        self.busy = true;
+        self.dialog_error = None;
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(title.into()),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = match picker.await {
+                Ok(Ok(Some(paths))) => this.update(cx, |view, cx| {
+                    if let Some(path) = paths.into_iter().next() {
+                        view.complete_selection(selection, path, cx);
+                    } else {
+                        view.finish_dialog(None, cx);
+                    }
+                }),
+                Ok(Err(error)) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
+                Ok(Ok(None)) => this.update(cx, |view, cx| view.finish_dialog(None, cx)),
+                Err(error) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
+            };
+        })
+        .detach();
+    }
+    fn choose_destination(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.workspace.request(Action::Plan).is_none() {
+            return;
+        }
+        let directory = self
+            .workspace
+            .source()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."))
+            .to_owned();
+        self.busy = true;
+        self.dialog_error = None;
+        let picker = cx.prompt_for_new_path(&directory, Some("converted.3mf"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = match picker.await {
+                Ok(Ok(Some(path))) => this.update(cx, |view, cx| {
+                    view.complete_selection(Selection::Destination, path, cx)
+                }),
+                Ok(Err(error)) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
+                Ok(Ok(None)) => this.update(cx, |view, cx| view.finish_dialog(None, cx)),
+                Err(error) => this.update(cx, |view, cx| {
+                    view.finish_dialog(Some(error.to_string()), cx)
+                }),
+            };
+        })
+        .detach();
+    }
+    fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(request) = self.workspace.request(action) else {
+            return;
+        };
+        self.busy = true;
+        self.active = Some(action);
+        self.dialog_error = None;
+        self.workspace.feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { request.execute() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.workspace.finish(action, result);
+                view.active = None;
+                view.busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn aligned(element: Div, lang: Language) -> Div {
+    if lang.rtl() {
+        element.text_right()
+    } else {
+        element
+    }
+}
+fn direction(row: Div, lang: Language) -> Div {
+    if lang.rtl() {
+        row.flex_row_reverse()
+    } else {
+        row.flex_row()
+    }
+}
+fn panel() -> Div {
+    div()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(STROKE))
+        .bg(rgb(PANEL))
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2()
+}
+fn fact(label: &'static str, value: String, lang: Language) -> Div {
+    direction(div().flex().items_center().justify_between().gap_3(), lang)
+        .child(div().text_color(rgb(MUTED)).child(label))
+        .child(div().text_color(rgb(INK)).child(value))
+}
+fn val(value: &Value, lang: Language) -> String {
+    match value {
+        Value::String(s) if !s.is_empty() => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => lang.t("Not declared", "לא צוין").to_owned(),
+    }
+}
+fn geometry(data: &Value, l: Language) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(fact(
+            l.t("Printer model", "דגם מדפסת"),
+            val(&data["printer_model"], l),
+            l,
+        ))
+        .child(fact(
+            l.t("Objects", "אובייקטים"),
+            val(&data["objects"], l),
+            l,
+        ))
+        .child(fact(
+            l.t("Vertices", "קודקודים"),
+            val(&data["vertices"], l),
+            l,
+        ))
+        .child(fact(
+            l.t("Triangles", "משולשים"),
+            val(&data["triangles"], l),
+            l,
+        ))
+}
+fn status_title(action: Action, l: Language) -> &'static str {
+    match action {
+        Action::Inspect => l.t("Inspect project", "בדיקת פרויקט"),
+        Action::Plan => l.t("Validate conversion", "אימות המרה"),
+        Action::Convert => l.t("Convert and save", "המרה ושמירה"),
+    }
+}
+fn feedback(view: &InspectWindow, l: Language) -> Div {
+    if let Some(error) = &view.dialog_error {
+        return aligned(div().text_color(rgb(ERROR)).child(error.clone()), l);
+    }
+    if let Some(action) = view.active {
+        return aligned(
+            div()
+                .text_color(rgb(MUTED))
+                .child(format!("{}…", status_title(action, l))),
+            l,
+        );
+    }
+    let Some((action, result)) = &view.workspace.feedback else {
+        let hint = if view.workspace.source().is_none() {
+            l.t("Select a project to begin.", "בחרו פרויקט כדי להתחיל.")
+        } else if view.workspace.bundle().is_none() {
+            l.t(
+                "Choose an already resolved OEM bundle.",
+                "בחרו חבילת פרופילים שכבר נפתרה.",
+            )
+        } else {
+            l.t(
+                "Validate the selection, or choose a new output file and convert.",
+                "אמתו את הבחירה, או בחרו קובץ פלט חדש ובצעו המרה.",
+            )
+        };
+        return aligned(div().text_color(rgb(MUTED)).child(hint), l);
+    };
+    match result {
+        Err(error) => aligned(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(ERROR))
+                        .child(l.t("Operation failed", "הפעולה נכשלה")),
+                )
+                .child(format!("{}: {}", error.code, error.message)),
+            l,
+        ),
+        Ok(data) => match action {
+            Action::Inspect => geometry(data, l),
+            Action::Plan => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(aligned(
+                    div().child(l.t("Conversion validated by the engine", "ההמרה אומתה במנוע")),
+                    l,
+                ))
+                .child(fact(
+                    l.t("Target printer", "מדפסת יעד"),
+                    val(&data["validation"]["printer"], l),
+                    l,
+                ))
+                .child(fact(l.t("Nozzle", "נחיר"), val(&data["nozzle"], l), l))
+                .child(fact(
+                    l.t("Material slots", "מקומות לחומרים"),
+                    val(&data["validation"]["slot_count"], l),
+                    l,
+                )),
+            Action::Convert => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(aligned(
+                    div().child(l.t(
+                        "New project saved and read back",
+                        "פרויקט חדש נשמר ונקרא מחדש",
+                    )),
+                    l,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(val(&data["destination"], l)),
+                )
+                .child(geometry(&data["readback"], l))
+                .child(fact(
+                    l.t("Slice caches", "נתוני חיתוך שמורים"),
+                    val(&data["readback"]["slice_caches"], l),
+                    l,
+                ))
+                .child(aligned(
+                    div().text_sm().text_color(rgb(MUTED)).child(l.t(
+                        "Import into the destination slicer has not been checked here.",
+                        "פתיחה בסלייסר היעד לא אומתה כאן.",
+                    )),
+                    l,
+                )),
+        },
+    }
+}
+fn selection_row(label: &'static str, path: Option<&PathBuf>, button: Button, l: Language) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            direction(div().flex().items_center().justify_between().gap_2(), l)
+                .child(div().child(label))
+                .child(button),
+        )
+        .child(aligned(
+            div().text_sm().text_color(rgb(MUTED)).child(
+                path.map(|p| p.display().to_string())
+                    .unwrap_or_else(|| l.t("Not selected", "לא נבחר").to_owned()),
+            ),
+            l,
+        ))
+}
+
+fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWindow>) -> Div {
+    const PAGE: usize = 12;
+    let busy = view.busy;
+    let mut body = panel()
+        .child(aligned(
+            div().child(l.t("Installed OEM profiles", "פרופילי יצרן מותקנים")),
+            l,
+        ))
+        .child(
+            Button::new("discover-installed")
+                .label(l.t("Discover installed slicers", "איתור סלייסרים מותקנים"))
+                .disabled(busy)
+                .on_click(cx.listener(|v, _, _, cx| v.discover_profiles(cx))),
+        );
+    if let Some(found) = &view.installed {
+        let mut index = 0;
+        for install in found["installations"].as_array().into_iter().flatten() {
+            for manifest in install["manifests"].as_array().into_iter().flatten() {
+                let Some(path) = manifest["path"].as_str() else {
+                    continue;
+                };
+                let path = PathBuf::from(path);
+                let label = format!(
+                    "{} {}",
+                    val(&manifest["vendor"], l),
+                    val(&manifest["version"], l)
+                );
+                body = body.child(
+                    Button::new(SharedString::from(format!("manifest-{index}")))
+                        .label(SharedString::from(label))
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(move |v, _, _, cx| v.select_catalog(path.clone(), cx)),
+                        ),
+                );
+                index += 1;
+            }
+        }
+        if index == 0 {
+            body = body.child(l.t(
+                "No installed OEM manifests found.",
+                "לא נמצאו קטלוגים מותקנים.",
+            ));
+        }
+    }
+    if let Some((_, catalog)) = &view.catalog {
+        let machines = catalog["machines"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let start = view.catalog_page.saturating_mul(PAGE).min(machines.len());
+        let end = start.saturating_add(PAGE).min(machines.len());
+        body = body
+            .child(fact(l.t("Catalog", "קטלוג"), val(&catalog["vendor"], l), l))
+            .child(fact(
+                l.t("Process profiles", "פרופילי תהליך"),
+                val(&catalog["counts"]["processes"], l),
+                l,
+            ))
+            .child(fact(
+                l.t("Material profiles", "פרופילי חומר"),
+                val(&catalog["counts"]["materials"], l),
+                l,
+            ));
+        for (index, machine) in machines.iter().enumerate().skip(start).take(PAGE) {
+            let Some(name) = machine["name"].as_str() else {
+                continue;
+            };
+            let name = name.to_owned();
+            body = body.child(
+                Button::new(SharedString::from(format!("machine-{index}")))
+                    .label(SharedString::from(name.clone()))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |v, _, _, cx| v.select_machine(name.clone(), cx))),
+            );
+        }
+        body = body.child(
+            direction(div().flex().items_center().gap_2(), l)
+                .child(
+                    Button::new("catalog-prev")
+                        .label(l.t("Previous", "הקודם"))
+                        .disabled(busy || start == 0)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.catalog_page = v.catalog_page.saturating_sub(1);
+                            cx.notify();
+                        })),
+                )
+                .child(div().child(format!(
+                    "{}-{} / {}",
+                    if machines.is_empty() { 0 } else { start + 1 },
+                    end,
+                    machines.len()
+                )))
+                .child(
+                    Button::new("catalog-next")
+                        .label(l.t("Next", "הבא"))
+                        .disabled(busy || end >= machines.len())
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.catalog_page += 1;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    if let Some(defaults) = &view.defaults {
+        body = body
+            .child(fact(
+                l.t("Selected machine", "מדפסת שנבחרה"),
+                val(&defaults["machine"], l),
+                l,
+            ))
+            .child(fact(
+                l.t("Default process", "תהליך ברירת מחדל"),
+                format!(
+                    "{} ({})",
+                    val(&defaults["process"]["name"], l),
+                    val(&defaults["process"]["status"], l)
+                ),
+                l,
+            ));
+        for slot in defaults["filaments"]["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            body = body.child(fact(
+                l.t("Default material", "חומר ברירת מחדל"),
+                format!("{} ({})", val(&slot["name"], l), val(&slot["status"], l)),
+                l,
+            ));
+        }
+        body = body.child(aligned(
+            div().text_sm().text_color(rgb(MUTED)).child(l.t(
+                "Declared defaults only; conversion compatibility not validated.",
+                "ברירות מחדל מוצהרות בלבד; התאמת ההמרה טרם אומתה.",
+            )),
+            l,
+        ));
+    }
+    body
+}
+
+impl Render for InspectWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.language;
+        let busy = self.busy;
+        let can_plan = self.workspace.request(Action::Plan).is_some();
+        let can_convert = self.workspace.request(Action::Convert).is_some();
+        let header = direction(div().flex().items_center().justify_between(), l)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(aligned(div().text_lg().child("SliceCraft"), l))
+                    .child(aligned(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(l.t("Editable 3MF conversion", "המרת פרויקטים עריכים")),
+                        l,
+                    )),
+            )
+            .child(
+                Button::new("language")
+                    .label(l.t("עברית", "English"))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.language = if view.language.rtl() {
+                            Language::En
+                        } else {
+                            Language::He
+                        };
+                        cx.notify();
+                    })),
+            );
+        let inputs = panel()
+            .child(selection_row(
+                l.t("Source project", "פרויקט מקור"),
+                self.workspace.source(),
+                Button::new("choose-project")
+                    .label(l.t("Choose 3MF", "בחירת 3MF"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.choose(Selection::Source, cx))),
+                l,
+            ))
+            .child(selection_row(
+                l.t("Resolved OEM bundle (JSON)", "חבילת פרופילים פתורה (JSON)"),
+                self.workspace.bundle(),
+                Button::new("choose-bundle")
+                    .label(l.t("Choose bundle", "בחירת חבילה"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.choose(Selection::Bundle, cx))),
+                l,
+            ))
+            .child(selection_row(
+                l.t("New output file", "קובץ פלט חדש"),
+                self.workspace.destination(),
+                Button::new("choose-output")
+                    .label(l.t("Choose destination", "בחירת יעד"))
+                    .disabled(busy || !can_plan)
+                    .on_click(cx.listener(|v, _, _, cx| v.choose_destination(cx))),
+                l,
+            ));
+        let actions = direction(div().flex().items_center().gap_2(), l)
+            .child(
+                Button::new("plan")
+                    .label(status_title(Action::Plan, l))
+                    .disabled(busy || !can_plan)
+                    .on_click(cx.listener(|v, _, _, cx| v.run(Action::Plan, cx))),
+            )
+            .child(
+                Button::new("convert")
+                    .label(status_title(Action::Convert, l))
+                    .disabled(busy || !can_convert)
+                    .on_click(cx.listener(|v, _, _, cx| v.run(Action::Convert, cx))),
+            );
+        div()
+            .id("workbench-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .text_color(rgb(INK))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(header)
+            .child(inputs)
+            .child(installed_panel(self, l, cx))
+            .child(actions)
+            .child(panel().child(feedback(self, l)))
+    }
+}
+
+fn main() {
+    gpui_kit::application().run(|cx| {
+        gpui_kit::init(cx);
+        let bounds = Bounds::centered(None, size(px(820.), px(700.)), cx);
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("SliceCraft".into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(560.), px(480.))),
+            ..Default::default()
+        };
+        if let Err(error) =
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| InspectWindow::default()))
+        {
+            eprintln!("SliceCraft native window failed: {error}");
+        }
+    });
+}
