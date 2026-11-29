@@ -719,10 +719,7 @@ mod tests {
             assert!(ready.contains("u1"));
             assert!(ready.contains("qidi"));
         }
-        super::retain_valid_discovery(
-            &mut current,
-            &json!({"ok":true,"data":{"profiles":[]}}),
-        );
+        super::retain_valid_discovery(&mut current, &json!({"ok":true,"data":{"profiles":[]}}));
         assert!(super::ready_from_preferences(&current, &saved, None).is_empty());
     }
 
