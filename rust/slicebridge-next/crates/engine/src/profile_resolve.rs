@@ -14,6 +14,9 @@ use std::{
 /// Most profiles followed in one chain, counting the requested profile itself.
 const MAX_DEPTH: usize = 8;
 const MAX_PROFILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Most sibling JSON files searched for a declared name, and the most bytes read doing so.
+const MAX_SIBLINGS: usize = 2048;
+const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize, JsonSchema, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -256,6 +259,8 @@ fn base_profile(
         return Err(error("missing_base", "Child profile has no directory"));
     };
     let mut matches = Vec::new();
+    let mut siblings = Vec::new();
+    let mut siblings_truncated = false;
     for entry in std::fs::read_dir(directory).map_err(|e| error("profile_read", e.to_string()))? {
         let path = entry
             .map_err(|e| error("profile_read", e.to_string()))?
@@ -263,20 +268,31 @@ fn base_profile(
         let is_json = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        if is_json
-            && path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.eq_ignore_ascii_case(base))
+        if !is_json {
+            continue;
+        }
+        if path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(base))
         {
-            matches.push(path);
+            matches.push(path.clone());
+        }
+        if siblings.len() < MAX_SIBLINGS {
+            siblings.push(path);
+        } else {
+            siblings_truncated = true;
         }
     }
     match matches.as_slice() {
-        [] => Err(error(
-            "missing_base",
-            format!("No base profile named {base:?} beside its child"),
-        )),
+        [] => declared_name_base(
+            ctx,
+            vendor_dir,
+            directory,
+            base,
+            &siblings,
+            siblings_truncated,
+        ),
         [path] if path.file_stem().and_then(|stem| stem.to_str()) == Some(base) => {
             vendor_file(ctx, vendor_dir, path)
         }
@@ -287,6 +303,90 @@ fn base_profile(
         _ => Err(error(
             "ambiguous_base",
             format!("More than one base profile matches {base:?}"),
+        )),
+    }
+}
+
+/// Fallback when no file is named `base`: the one sibling JSON that declares exactly
+/// `"name": base`. Only the child's own directory is searched, every candidate goes through
+/// `vendor_file` before it is opened, and the scan is bounded in files and bytes. A sibling
+/// is parsed as JSON (including escaped name strings); malformed siblings that mention
+/// the requested name and oversized candidates fail rather than guessing.
+fn declared_name_base(
+    ctx: &Context,
+    vendor_dir: &Path,
+    directory: &Path,
+    base: &str,
+    siblings: &[PathBuf],
+    truncated: bool,
+) -> Result<PathBuf, CommandError> {
+    let missing = || {
+        error(
+            "missing_base",
+            format!("No base profile named {base:?} beside its child"),
+        )
+    };
+    if truncated {
+        return Err(error(
+            "base_scan_too_large",
+            format!("More than {MAX_SIBLINGS} sibling profiles to search for {base:?}"),
+        ));
+    }
+    let needle = serde_json::to_string(base)
+        .map_err(|e| error("invalid_profile", e.to_string()))?
+        .trim_matches('"')
+        .to_ascii_lowercase()
+        .into_bytes();
+    let mut budget = MAX_SCAN_BYTES;
+    let mut exact = Vec::new();
+    let mut case_conflicts = 0usize;
+    for path in siblings {
+        // Anything outside the vendor directory or the read root cannot be a base: skip it.
+        let Ok(path) = vendor_file(ctx, vendor_dir, path) else {
+            continue;
+        };
+        if path.parent() != Some(directory) || !path.is_file() {
+            continue;
+        }
+        let file = File::open(&path).map_err(|e| error("profile_read", e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PROFILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| error("profile_read", e.to_string()))?;
+        budget = budget.checked_sub(bytes.len() as u64).ok_or_else(|| {
+            error(
+                "base_scan_too_large",
+                format!("Searching for {base:?} exceeds the read budget"),
+            )
+        })?;
+        if bytes.len() as u64 > MAX_PROFILE_BYTES {
+            return Err(error("profile_read", "Profile exceeds 4 MiB"));
+        }
+        let text = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let value: Value = match serde_json::from_slice(text) {
+            Ok(value) => value,
+            Err(e)
+                if bytes
+                    .to_ascii_lowercase()
+                    .windows(needle.len().max(1))
+                    .any(|window| window == needle.as_slice()) =>
+            {
+                return Err(error("invalid_profile", e.to_string()));
+            }
+            Err(_) => continue,
+        };
+        match value.get("name").and_then(Value::as_str) {
+            Some(name) if name == base => exact.push(path),
+            Some(name) if name.eq_ignore_ascii_case(base) => case_conflicts += 1,
+            _ => {}
+        }
+    }
+    match exact.len() {
+        0 => Err(missing()),
+        1 if case_conflicts == 0 => Ok(exact.remove(0)),
+        _ => Err(error(
+            "ambiguous_base",
+            format!("More than one base profile declares the name {base:?}"),
         )),
     }
 }
@@ -475,6 +575,91 @@ mod tests {
         );
         assert_eq!(
             code(resolve_process(&ctx, &manifest, "Broken")),
+            "invalid_profile"
+        );
+    }
+
+    #[test]
+    fn a_base_is_found_by_its_declared_name_beside_the_child() {
+        let tree = Tree::new("declared");
+        tree.profile(
+            "Generic PLA",
+            r#"{"name":"Generic \u0050LA@X5","a":"base","b":"base"}"#,
+        );
+        tree.profile("Unrelated", "{ not json");
+        tree.profile(
+            "Mid",
+            r#"{"name":"Mid","inherits":"Generic PLA@X5","b":"mid"}"#,
+        );
+        tree.profile("Leaf", r#"{"name":"Leaf","inherits":"Mid"}"#);
+        let manifest = tree.manifest(&["Leaf"]);
+        let value = resolve_process(&Context::local(), &manifest, "Leaf").unwrap();
+        let names: Vec<&str> = value["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| link["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Leaf", "Mid", "Generic PLA@X5"]);
+        assert!(value["chain"][2]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Generic PLA.json"));
+        assert_eq!(value["profile"]["a"], "base");
+        assert_eq!(value["profile"]["b"], "mid");
+        assert_eq!(value["key_origin"]["a"], 2);
+    }
+
+    #[test]
+    fn declared_name_aliases_reject_duplicates_case_conflicts_and_other_directories() {
+        let tree = Tree::new("alias-reject");
+        tree.profile("One", r#"{"name":"Twin@X5"}"#);
+        tree.profile("Two", r#"{"name":"Twin@X5"}"#);
+        tree.profile("Lower", r#"{"name":"solo@x5"}"#);
+        tree.profile("Both", r#"{"name":"Mixed@X5"}"#);
+        tree.profile("BothLower", r#"{"name":"mixed@x5"}"#);
+        tree.profile("Torn", r#"{"name":"Torn@X5""#);
+        fs::create_dir_all(tree.root.join("Vendor").join("filament")).unwrap();
+        fs::write(
+            tree.root.join("Vendor").join("filament").join("Far.json"),
+            r#"{"name":"Far@X5"}"#,
+        )
+        .unwrap();
+        for (leaf, base) in [
+            ("ChildTwin", "Twin@X5"),
+            ("ChildSolo", "Solo@X5"),
+            ("ChildMixed", "Mixed@X5"),
+            ("ChildFar", "Far@X5"),
+            ("ChildTorn", "Torn@X5"),
+        ] {
+            tree.profile(leaf, &format!(r#"{{"name":"{leaf}","inherits":"{base}"}}"#));
+        }
+        let manifest = tree.manifest(&[
+            "ChildTwin",
+            "ChildSolo",
+            "ChildMixed",
+            "ChildFar",
+            "ChildTorn",
+        ]);
+        let ctx = Context::local();
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "ChildTwin")),
+            "ambiguous_base"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "ChildSolo")),
+            "missing_base"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "ChildMixed")),
+            "ambiguous_base"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "ChildFar")),
+            "missing_base"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "ChildTorn")),
             "invalid_profile"
         );
     }
