@@ -353,6 +353,32 @@ fn record_origin_reply(cache: &mut BTreeMap<String, bool>, paths: &[String], rep
     }
 }
 
+// Registry source revisions also change on CLI/MCP reselection of the same
+// path. Retire cached row metadata and the outstanding lookup for that source,
+// without invalidating other staged rows or repeating work on progress ticks.
+fn refresh_source_row_metadata(
+    observed_revision: &mut Option<u64>,
+    snapshot: &Value,
+    origins: &mut BTreeMap<String, bool>,
+    pending: &mut BTreeMap<String, u64>,
+    subtitles: &mut BTreeMap<String, String>,
+) -> bool {
+    let Some(revision) = snapshot["source_revision"].as_u64() else {
+        return false;
+    };
+    if *observed_revision == Some(revision) {
+        return false;
+    }
+    *observed_revision = Some(revision);
+    let Some(path) = snapshot["source"].as_str().filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let origin = origins.remove(path).is_some();
+    let lookup = pending.remove(path).is_some();
+    let subtitle = subtitles.remove(path).is_some();
+    origin || lookup || subtitle
+}
+
 // OS metadata reads may finish after a source was removed and re-added under
 // the same path. Accept only matching current request IDs to prevent a stale
 // background result from lending a new file a MakerWorld badge.
@@ -770,6 +796,7 @@ struct SliceBridgeWindow {
     suppressed_source: Option<String>,
     // Go source-row folder and size captured when each path enters the queue.
     source_subtitles: BTreeMap<String, String>,
+    source_metadata_revision: Option<u64>,
     // Per queued path: true only for an exact high-confidence MakerWorld origin. Filled outside render.
     makerworld_origins: BTreeMap<String, bool>,
     makerworld_pending: BTreeMap<String, u64>,
@@ -1412,6 +1439,7 @@ impl SliceBridgeWindow {
             destination_picker_gate: DestinationPickerGate::default(),
             suppressed_source: None,
             source_subtitles: BTreeMap::new(),
+            source_metadata_revision: None,
             makerworld_origins: BTreeMap::new(),
             makerworld_pending: BTreeMap::new(),
             makerworld_token: 0,
@@ -1599,6 +1627,13 @@ impl SliceBridgeWindow {
     // Paths and request IDs are all local, bounded, and never contain URLs.
     fn sync_makerworld_origins(&mut self, cx: &mut Context<Self>) {
         let snap = self.commands.snapshot();
+        refresh_source_row_metadata(
+            &mut self.source_metadata_revision,
+            &snap,
+            &mut self.makerworld_origins,
+            &mut self.makerworld_pending,
+            &mut self.source_subtitles,
+        );
         let display = queue_display_paths(&snap, self.suppressed_source.as_deref());
         sync_source_subtitles(&display, &mut self.source_subtitles);
         let unknown = origin_lookup_plan(&display, &mut self.makerworld_origins);
@@ -1626,6 +1661,13 @@ impl SliceBridgeWindow {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     let snapshot = view.commands.snapshot();
+                    let invalidated = refresh_source_row_metadata(
+                        &mut view.source_metadata_revision,
+                        &snapshot,
+                        &mut view.makerworld_origins,
+                        &mut view.makerworld_pending,
+                        &mut view.source_subtitles,
+                    );
                     let display = queue_display_paths(&snapshot, view.suppressed_source.as_deref());
                     if apply_origin_reply(
                         &mut view.makerworld_origins,
@@ -1635,6 +1677,7 @@ impl SliceBridgeWindow {
                         token,
                         &reply,
                     ) > 0
+                        || invalidated
                     {
                         cx.notify();
                     }
@@ -3325,6 +3368,50 @@ mod makerworld_badge_tests {
         );
         assert_eq!(cache.get("m.3mf"), Some(&false));
         assert!(inflight.is_empty());
+    }
+
+    #[test]
+    fn external_same_path_revision_retires_only_the_changed_row_metadata() {
+        let mut revision = Some(4);
+        let mut origins = BTreeMap::from([("a.3mf".to_owned(), true), ("b.3mf".to_owned(), true)]);
+        let mut pending = BTreeMap::from([("a.3mf".to_owned(), 1), ("b.3mf".to_owned(), 2)]);
+        let mut subtitles = BTreeMap::from([
+            ("a.3mf".to_owned(), "old size".to_owned()),
+            ("b.3mf".to_owned(), "other size".to_owned()),
+        ]);
+        let current = json!({"source":"a.3mf","source_revision":5});
+        assert!(super::refresh_source_row_metadata(
+            &mut revision,
+            &current,
+            &mut origins,
+            &mut pending,
+            &mut subtitles,
+        ));
+        assert!(!origins.contains_key("a.3mf"));
+        assert!(!pending.contains_key("a.3mf"));
+        assert!(!subtitles.contains_key("a.3mf"));
+        assert_eq!(origins.get("b.3mf"), Some(&true));
+        assert_eq!(pending.get("b.3mf"), Some(&2));
+        assert_eq!(subtitles.get("b.3mf").map(String::as_str), Some("other size"));
+        let paths = owned(&["a.3mf", "b.3mf"]);
+        let old_reply = json!({"ok":true,"data":{"a.3mf":{"kind":"makerworld","confidence":"high"}}});
+        assert_eq!(
+            apply_origin_reply(&mut origins, &mut pending, &paths, &paths[..1], 1, &old_reply),
+            0
+        );
+        assert_eq!(origin_lookup_plan(&paths, &mut origins), owned(&["a.3mf"]));
+        pending.insert("a.3mf".to_owned(), 3);
+        subtitles.insert("a.3mf".to_owned(), "new size".to_owned());
+        // A progress-only snapshot must not invalidate the newly issued lookup.
+        assert!(!super::refresh_source_row_metadata(
+            &mut revision,
+            &json!({"source":"a.3mf","source_revision":5,"phase":"running"}),
+            &mut origins,
+            &mut pending,
+            &mut subtitles,
+        ));
+        assert_eq!(pending.get("a.3mf"), Some(&3));
+        assert_eq!(subtitles.get("a.3mf").map(String::as_str), Some("new size"));
     }
 
     #[test]
