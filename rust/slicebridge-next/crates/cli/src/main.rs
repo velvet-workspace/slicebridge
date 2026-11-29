@@ -120,6 +120,16 @@ fn serve(ctx: &Context) -> io::Result<()> {
     Ok(())
 }
 
+// A dash selects stdin rather than a command-line JSON argument. This lets
+// Windows callers submit large batch selections without the argv length limit.
+fn parse_call_input(input: &str, reader: impl io::Read) -> serde_json::Result<Value> {
+    if input == "-" {
+        serde_json::from_reader(reader)
+    } else {
+        serde_json::from_str(input)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -144,7 +154,7 @@ fn main() -> ExitCode {
             }
         }
         [command, name, input] if command == "call" => {
-            let value: Value = match serde_json::from_str(input) {
+            let value: Value = match parse_call_input(input, io::stdin().lock()) {
                 Ok(value) => value,
                 Err(error) => {
                     eprintln!("{error}");
@@ -182,8 +192,38 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("Usage: slicebridge-next-cli commands | help <id> | call <id> <json> | mcp --automation-read-root <dir> --automation-write-root <dir>");
+            eprintln!("Usage: slicebridge-next-cli commands | help <id> | call <id> <json|-> | mcp --automation-read-root <dir> --automation-write-root <dir>");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_input_tests {
+    use super::*;
+
+    #[test]
+    fn inline_json_is_unchanged() {
+        assert_eq!(
+            parse_call_input(r#"{"paths":["a.3mf"]}"#, io::empty()).unwrap(),
+            json!({"paths":["a.3mf"]})
+        );
+    }
+
+    #[test]
+    fn stdin_accepts_large_unicode_batch_json() {
+        let expected = json!({"paths": (0..2000)
+            .map(|i| format!("D:/projects/\u{05de}\u{05d5}\u{05d3}\u{05dc}-{i:04}-example.3mf"))
+            .collect::<Vec<_>>()});
+        let bytes = serde_json::to_vec(&expected).unwrap();
+        assert!(bytes.len() > 32_767);
+        assert_eq!(parse_call_input("-", bytes.as_slice()).unwrap(), expected);
+    }
+
+    #[test]
+    fn stdin_rejects_empty_malformed_and_trailing_json() {
+        for bytes in [b"".as_slice(), b"{".as_slice(), b"{} {}".as_slice()] {
+            assert!(parse_call_input("-", bytes).is_err());
         }
     }
 }
