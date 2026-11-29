@@ -78,10 +78,12 @@ fn io_rejection(error: std::io::Error) -> Rejection {
 }
 
 fn checked_metadata(path: &Path) -> Result<Metadata, Rejection> {
-    let invalid = || (
+    let invalid = || {
+        (
         IntakeStatus::InvalidPath,
         "Expected an explicit absolute drive path with no parent traversal or alternate streams".into(),
-    );
+    )
+    };
     if !path.is_absolute() || path.components().count() > MAX_PATH_COMPONENTS {
         return Err(invalid());
     }
@@ -110,15 +112,23 @@ fn checked_metadata(path: &Path) -> Result<Metadata, Rejection> {
         }
         let metadata = fs::symlink_metadata(&prefix).map_err(io_rejection)?;
         if is_reparse(&metadata) {
-            return Err((IntakeStatus::ReparsePoint, "Reparse traversal is not supported".into()));
+            return Err((
+                IntakeStatus::ReparsePoint,
+                "Reparse traversal is not supported".into(),
+            ));
         }
         final_metadata = Some(metadata);
     }
     final_metadata.ok_or_else(invalid)
 }
 
-fn item(selection: &Path, candidate: &Path, status: IntakeStatus,
-        canonical_path: Option<PathBuf>, detail: Option<String>) -> IntakeItem {
+fn item(
+    selection: &Path,
+    candidate: &Path,
+    status: IntakeStatus,
+    canonical_path: Option<PathBuf>,
+    detail: Option<String>,
+) -> IntakeItem {
     IntakeItem {
         selection: selection.to_path_buf(),
         candidate: candidate.to_path_buf(),
@@ -138,35 +148,74 @@ fn collect_file(
     metadata: Metadata,
     seen: &mut HashSet<PathBuf>,
 ) -> IntakeItem {
-    if !metadata.is_file() || !candidate.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("3mf")) {
-        return reject(selection, candidate, (IntakeStatus::Unsupported, "Only regular .3mf files are accepted".into()));
+    if !metadata.is_file()
+        || !candidate
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"))
+    {
+        return reject(
+            selection,
+            candidate,
+            (
+                IntakeStatus::Unsupported,
+                "Only regular .3mf files are accepted".into(),
+            ),
+        );
     }
     let canonical = match fs::canonicalize(candidate) {
         Ok(path) => path,
         Err(error) => return reject(selection, candidate, io_rejection(error)),
     };
     if seen.contains(&canonical) {
-        return item(selection, candidate, IntakeStatus::Duplicate, Some(canonical), None);
+        return item(
+            selection,
+            candidate,
+            IntakeStatus::Duplicate,
+            Some(canonical),
+            None,
+        );
     }
     if seen.len() >= MAX_SOURCES {
-        return reject(selection, candidate, (IntakeStatus::LimitExceeded, "Batch source limit reached".into()));
+        return reject(
+            selection,
+            candidate,
+            (
+                IntakeStatus::LimitExceeded,
+                "Batch source limit reached".into(),
+            ),
+        );
     }
     seen.insert(canonical.clone());
-    item(selection, candidate, IntakeStatus::Accepted, Some(canonical), None)
+    item(
+        selection,
+        candidate,
+        IntakeStatus::Accepted,
+        Some(canonical),
+        None,
+    )
 }
 
 fn directory_entries(path: &Path, remaining: &mut usize) -> Result<Vec<PathBuf>, Rejection> {
     if *remaining == 0 {
-        return Err((IntakeStatus::LimitExceeded, "Total directory scan limit reached".into()));
+        return Err((
+            IntakeStatus::LimitExceeded,
+            "Total directory scan limit reached".into(),
+        ));
     }
     let mut entries = Vec::new();
     for entry in fs::read_dir(path).map_err(io_rejection)? {
         if *remaining == 0 {
-            return Err((IntakeStatus::LimitExceeded, "Total directory scan limit reached".into()));
+            return Err((
+                IntakeStatus::LimitExceeded,
+                "Total directory scan limit reached".into(),
+            ));
         }
         *remaining -= 1;
         if entries.len() == MAX_DIRECTORY_ENTRIES {
-            return Err((IntakeStatus::LimitExceeded, "Directory entry limit reached; no partial selection".into()));
+            return Err((
+                IntakeStatus::LimitExceeded,
+                "Directory entry limit reached; no partial selection".into(),
+            ));
         }
         entries.push(entry.map_err(io_rejection)?.path());
     }
@@ -190,12 +239,17 @@ pub fn collect_sources(input: IntakeInput) -> Result<IntakeResult, IntakeError> 
             Ok(metadata) if metadata.is_dir() => {
                 match directory_entries(&selection, &mut remaining) {
                     Err(error) => items.push(reject(&selection, &selection, error)),
-                    Ok(entries) if entries.is_empty() => items.push(reject(&selection, &selection,
-                        (IntakeStatus::Unsupported, "Directory is empty".into()))),
+                    Ok(entries) if entries.is_empty() => items.push(reject(
+                        &selection,
+                        &selection,
+                        (IntakeStatus::Unsupported, "Directory is empty".into()),
+                    )),
                     Ok(entries) => {
                         for candidate in entries {
                             let receipt = match checked_metadata(&candidate) {
-                                Ok(metadata) => collect_file(&selection, &candidate, metadata, &mut seen),
+                                Ok(metadata) => {
+                                    collect_file(&selection, &candidate, metadata, &mut seen)
+                                }
                                 Err(error) => reject(&selection, &candidate, error),
                             };
                             items.push(receipt);
@@ -206,5 +260,8 @@ pub fn collect_sources(input: IntakeInput) -> Result<IntakeResult, IntakeError> 
             Ok(metadata) => items.push(collect_file(&selection, &selection, metadata, &mut seen)),
         }
     }
-    Ok(IntakeResult { accepted_count: seen.len(), items })
+    Ok(IntakeResult {
+        accepted_count: seen.len(),
+        items,
+    })
 }
