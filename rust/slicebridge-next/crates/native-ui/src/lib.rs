@@ -99,6 +99,22 @@ impl InstalledSelection {
             "machine":machine,"process":process,"filaments":filaments,"nozzle":nozzle}),
         })
     }
+    pub fn process_name(&self) -> &str {
+        self.args["process"].as_str().unwrap_or_default()
+    }
+    /// Catalog membership is not compatibility; the engine validates the selected process.
+    pub fn with_catalog_process(mut self, catalog: &Value, name: &str) -> Option<Self> {
+        if !catalog["processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry["name"].as_str() == Some(name))
+        {
+            return None;
+        }
+        self.args["process"] = json!(name);
+        Some(self)
+    }
     pub fn material_names(&self) -> Vec<String> {
         self.args["filaments"]
             .as_array()
@@ -471,5 +487,62 @@ mod explicit_material_tests {
         w.clear_installed();
         assert!(w.destination().is_none() && w.request(Action::Convert).is_none());
         println!("retained mixed-material output: {}", dest.display());
+    }
+}
+
+#[cfg(test)]
+mod explicit_process_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires installed X-5-Series OEM profiles"]
+    fn explicit_catalog_process_plans_and_saves() {
+        let found = discover_installed_profiles().unwrap();
+        let manifest = found["installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|i| i["manifests"].as_array().into_iter().flatten())
+            .find(|m| m["vendor"] == "X-5-Series")
+            .unwrap();
+        let path = PathBuf::from(manifest["path"].as_str().unwrap());
+        let defaults = read_machine_defaults(&path, "X-Plus 5 0.4 nozzle").unwrap();
+        let catalog = read_installed_catalog(&path).unwrap();
+        let initial = InstalledSelection::from_defaults(&defaults).unwrap();
+        assert!(initial
+            .clone()
+            .with_catalog_process(&catalog, "not in catalog")
+            .is_none());
+        let name = catalog["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .find(|n| n.ends_with("@X-Plus 5") && *n != initial.process_name())
+            .expect("installed alternative process for X-Plus 5");
+        println!("selected process: {name}");
+        let selection = initial.with_catalog_process(&catalog, name).unwrap();
+        assert_eq!(selection.process_name(), name);
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf")
+            .canonicalize()
+            .unwrap();
+        let before = std::fs::read(&source).unwrap();
+        let manifest_before = std::fs::read(&path).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("slicecraft-ui-process-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dest = root.join("converted.3mf");
+        let mut w = Workspace::default();
+        w.select(Selection::Source, source.clone());
+        w.select_installed(selection);
+        let plan = w.request(Action::Plan).unwrap().execute().unwrap();
+        println!("plan: {plan}");
+        w.select(Selection::Destination, dest.clone());
+        let result = w.request(Action::Convert).unwrap().execute().unwrap();
+        assert_eq!(result["readback"]["slice_caches"], 0);
+        assert!(dest.is_file());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), manifest_before);
+        println!("retained process-selection output: {}", dest.display());
     }
 }

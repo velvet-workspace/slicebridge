@@ -45,6 +45,8 @@ struct InspectWindow {
     catalog: Option<(PathBuf, Value)>,
     defaults: Option<Value>,
     catalog_page: usize,
+    process_page: usize,
+    process_choice: Option<String>,
     material_page: usize,
     material_choices: Vec<String>,
 }
@@ -132,6 +134,9 @@ impl InspectWindow {
                         v.material_choices = InstalledSelection::from_defaults(&data)
                             .map(|s| s.material_names())
                             .unwrap_or_default();
+                        v.process_choice = InstalledSelection::from_defaults(&data)
+                            .map(|s| s.process_name().to_owned());
+                        v.process_page = 0;
                         v.material_page = 0;
                         v.defaults = Some(data);
                     }
@@ -576,6 +581,82 @@ fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWi
         if let (Some(initial), Some((_, catalog))) =
             (InstalledSelection::from_defaults(defaults), &view.catalog)
         {
+            let processes = catalog["processes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let process_start = view.process_page.saturating_mul(PAGE).min(processes.len());
+            let process_end = process_start.saturating_add(PAGE).min(processes.len());
+            body = body
+                .child(l.t("Select installed process", "בחירת פרופיל תהליך"))
+                .child(
+                    div()
+                        .text_sm()
+                        .child(view.process_choice.clone().unwrap_or_default()),
+                );
+            for (i, entry) in processes.iter().enumerate().skip(process_start).take(PAGE) {
+                let Some(name) = entry["name"].as_str() else {
+                    continue;
+                };
+                let name = name.to_owned();
+                let chosen = view.process_choice.as_deref() == Some(name.as_str());
+                body = body.child(
+                    Button::new(SharedString::from(format!("process-{i}")))
+                        .label(SharedString::from(format!(
+                            "{} {}",
+                            if chosen { "[x]" } else { "[ ]" },
+                            name
+                        )))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.process_choice = Some(name.clone());
+                            v.workspace.clear_installed();
+                            cx.notify();
+                        })),
+                );
+            }
+            let default_process = initial.process_name().to_owned();
+            body = body.child(
+                direction(div().flex().items_center().gap_2(), l)
+                    .child(
+                        Button::new("process-prev")
+                            .label(l.t("Previous", "הקודם"))
+                            .disabled(busy || process_start == 0)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.process_page = v.process_page.saturating_sub(1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().child(format!(
+                        "{}-{} / {}",
+                        if processes.is_empty() {
+                            0
+                        } else {
+                            process_start + 1
+                        },
+                        process_end,
+                        processes.len()
+                    )))
+                    .child(
+                        Button::new("process-next")
+                            .label(l.t("Next", "הבא"))
+                            .disabled(busy || process_end >= processes.len())
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.process_page += 1;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-process")
+                            .label(l.t("Restore default process", "שחזור תהליך ברירת מחדל"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.process_choice = Some(default_process.clone());
+                                v.workspace.clear_installed();
+                                cx.notify();
+                            })),
+                    ),
+            );
             let materials = catalog["materials"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -645,6 +726,7 @@ fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWi
                     ),
             );
             let selection = InstalledSelection::from_defaults(defaults)
+                .and_then(|s| s.with_catalog_process(catalog, view.process_choice.as_deref()?))
                 .and_then(|s| s.with_catalog_materials(catalog, &view.material_choices));
             body = body.child(
                 Button::new("use-installed-defaults")
@@ -664,8 +746,8 @@ fn installed_panel(view: &InspectWindow, l: Language, cx: &mut Context<InspectWi
         }
         body = body.child(aligned(
             div().text_sm().text_color(rgb(MUTED)).child(l.t(
-                "Catalog selection is not a compatibility guarantee; validate with the engine.",
-                "בחירה מהקטלוג אינה מבטיחה תאימות; יש לאמת במנוע.",
+                "Validate catalog choices with the engine. Selected process is a base profile; source settings may be retained.",
+                "יש לאמת בחירה במנוע. פרופיל התהליך הנבחר הוא בסיס; הגדרות המקור עשויות להישמר.",
             )),
             l,
         ));
