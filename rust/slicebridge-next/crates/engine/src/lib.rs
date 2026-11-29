@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 mod batch;
 mod conversion;
 mod discovery;
+pub mod job_state;
+pub mod preferences;
 mod profile_resolve;
 mod profiles;
+mod settings_commands;
 mod source_details;
 
 #[derive(Debug, Serialize)]
@@ -199,6 +202,20 @@ static REGISTRY: &[ToolSpec] = &[
         run: profile_resolve::resolve,
     },
     ToolSpec {
+        id: "settings_load",
+        summary: "Read explicit versioned user preferences, or report defaults if absent; no file creation",
+        read_only: true,
+        schema: schema::<settings_commands::LoadInput>,
+        run: settings_commands::load,
+    },
+    ToolSpec {
+        id: "settings_save",
+        summary: "Replace valid V1 preferences at an explicit authorized path and verify persisted readback; reject incompatible files",
+        read_only: false,
+        schema: schema::<settings_commands::SaveInput>,
+        run: settings_commands::save,
+    },
+    ToolSpec {
         id: "project_plan",
         summary: "Validate a source and explicit resolved OEM profile bundle without writing files",
         read_only: true,
@@ -228,7 +245,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "name": spec.id, "description": spec.summary,
                 "inputSchema": (spec.schema)(),
-                "annotations": { "readOnlyHint": spec.read_only, "destructiveHint": false }
+                "annotations": { "readOnlyHint": spec.read_only, "destructiveHint": spec.id == "settings_save" }
             })
         })
         .collect()
