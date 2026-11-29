@@ -104,6 +104,14 @@ pub(super) fn ready_from_preferences(
     )
 }
 
+// A failed discovery is not evidence that installed targets disappeared.
+// Keep the previous valid snapshot, as the stable availability refresh does.
+fn retain_valid_discovery(current: &mut Value, reply: &Value) {
+    if reply["ok"] == true && reply["data"]["profiles"].is_array() {
+        *current = reply["data"].clone();
+    }
+}
+
 // Mirrors the source-locked Go guard in saveSettings: Auto nozzle cannot carry
 // a saved filament preset. Only used to show the localized reason before the
 // request; printer_settings::validate_for_save remains the authoritative check.
@@ -230,7 +238,7 @@ impl SliceBridgeWindow {
             // Echoed readback is the ground truth after atomic write.
             self.settings_loaded = reply["data"].clone();
             let fresh = self.commands.execute("profiles.discover", &json!({}));
-            self.ready_profiles = fresh["data"].clone();
+            retain_valid_discovery(&mut self.ready_profiles, &fresh);
             let ready = ready_from_preferences(
                 &self.ready_profiles,
                 &self.settings_loaded,
@@ -693,6 +701,28 @@ impl SliceBridgeWindow {
 mod tests {
     use super::{MATERIALS, TARGETS};
     use serde_json::json;
+    #[test]
+    fn failed_discovery_after_save_preserves_last_known_targets() {
+        let saved = slicebridge_alpha::printer_settings::defaults();
+        let mut current = json!({"profiles":[
+            {"target":"u1","nozzle":"0.4","ready":true},
+            {"target":"qidi","nozzle":"0.4","ready":true}
+        ]});
+        let before = current.clone();
+        for failed in [
+            json!({"ok":false,"error":"discovery failed"}),
+            json!({"ok":true,"data":null}),
+        ] {
+            super::retain_valid_discovery(&mut current, &failed);
+            assert_eq!(current, before);
+            let ready = super::ready_from_preferences(&current, &saved, None);
+            assert!(ready.contains("u1"));
+            assert!(ready.contains("qidi"));
+        }
+        super::retain_valid_discovery(&mut current, &json!({"ok":true,"data":{"profiles":[]}}));
+        assert!(super::ready_from_preferences(&current, &saved, None).is_empty());
+    }
+
     #[test]
     fn target_readiness_follows_saved_physical_nozzle_not_hardcoded_default() {
         let mut saved = slicebridge_alpha::printer_settings::defaults();
