@@ -78,6 +78,7 @@ fn transition(e: TransitionError) -> CommandError {
 struct ControlState {
     job: Job<Value, Value>,
     partial_receipt: Option<Value>,
+    completed_items: Vec<Value>,
 }
 
 /// One-shot batch execution handle, shareable through Arc. No mutex is held
@@ -113,6 +114,7 @@ impl BatchControl {
         serde_json::to_value(Snapshot {
             job: &state.job,
             partial_receipt: state.partial_receipt.as_ref(),
+            completed_items: &state.completed_items,
         })
         .map_err(|e| failure("result_encoding", e.to_string()))
     }
@@ -135,6 +137,21 @@ impl BatchControl {
             .map_err(transition)
     }
 
+    // Publish the item and its progress together so a polling UI cannot
+    // observe a completed count without the corresponding actual outcome.
+    fn record_item(&self, item: &ItemResult, total: usize) -> Result<(), CommandError> {
+        let receipt =
+            serde_json::to_value(item).map_err(|e| failure("result_encoding", e.to_string()))?;
+        let mut state = self.lock()?;
+        let completed = state.completed_items.len() + 1;
+        state
+            .job
+            .report_progress(completed as u64, total as u64)
+            .map_err(transition)?;
+        state.completed_items.push(receipt);
+        Ok(())
+    }
+
     fn cancellation_requested(&self) -> Result<bool, CommandError> {
         Ok(self.lock()?.job.is_cancel_requested())
     }
@@ -149,6 +166,8 @@ impl BatchControl {
             // completion wins: there is no unstarted file left to cancel.
             state.job.succeed(result.clone()).map_err(transition)?;
         }
+        // Terminal reports already contain every item (including unstarted).
+        state.completed_items.clear();
         Ok(())
     }
 
@@ -161,6 +180,8 @@ impl BatchControl {
 struct Snapshot<'a> {
     job: &'a Job<Value, Value>,
     partial_receipt: Option<&'a Value>,
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    completed_items: &'a [Value],
 }
 
 /// The Windows path key is lexical, not an authorization check. Do not probe
@@ -259,14 +280,17 @@ fn run(
                     Outcome::Failed { error }
                 }
             };
-            control.progress(succeeded + failed, total)?;
             outcome
         };
-        items.push(ItemResult {
+        let item = ItemResult {
             index,
             destination: item.destination,
             outcome,
-        });
+        };
+        if cancelled == 0 {
+            control.record_item(&item, total)?;
+        }
+        items.push(item);
         if cancelled == 0 {
             // The receipt exists before the observer sees the checkpoint.
             observe(succeeded + failed);
@@ -385,6 +409,39 @@ mod tests {
     }
 
     #[test]
+    fn running_snapshot_reports_actual_failed_item_before_next_file() {
+        let dir = Scratch::new();
+        let control = BatchControl::new();
+        let input = json!({"items":[dir.item("one.3mf"),dir.item("two.3mf")]});
+        let mut first = None;
+        let result = execute(&Context::local(), input, &control, |done| {
+            let snapshot = control.snapshot().unwrap();
+            if done == 0 {
+                assert!(snapshot.get("completed_items").is_none());
+            } else if done == 1 {
+                assert_eq!(
+                    snapshot["job"]["progress"],
+                    json!({"completed":1,"total":2})
+                );
+                let items = snapshot["completed_items"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["index"], 0);
+                assert_eq!(items[0]["status"], "failed");
+                assert!(items[0]["error"]["code"].is_string());
+                first = Some(items[0].clone());
+                control.request_cancel().unwrap();
+                assert_eq!(control.snapshot().unwrap()["completed_items"], json!(items));
+            }
+        })
+        .unwrap();
+        assert_eq!(result["items"][0], first.unwrap());
+        assert_eq!(result["items"][1]["status"], "not_started");
+        let terminal = control.snapshot().unwrap();
+        assert!(terminal.get("completed_items").is_none());
+        assert_eq!(terminal["partial_receipt"], result);
+    }
+
+    #[test]
     fn last_completed_file_wins_pending_cancel_and_preserves_old_shape() {
         let dir = Scratch::new();
         let control = BatchControl::new();
@@ -471,6 +528,10 @@ mod tests {
                     control_ref.snapshot().unwrap()["job"]["progress"],
                     json!({"completed":1,"total":2})
                 );
+                let live = control_ref.snapshot().unwrap();
+                assert_eq!(live["completed_items"].as_array().unwrap().len(), 1);
+                assert_eq!(live["completed_items"][0]["status"], "succeeded");
+                assert!(live["completed_items"][0]["result"]["receipt"].is_object());
                 assert!(first_ref.is_file() && !second_ref.exists());
                 control_ref.request_cancel().unwrap();
                 assert_eq!(status(control_ref), "cancel_requested");
