@@ -217,7 +217,7 @@ pub(super) fn collect_source_files(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>,
             files.push(path);
             if files.len() > MAX_SOURCE_FILES {
                 return Err(format!(
-                    "You can queue a maximum of {MAX_SOURCE_FILES} 3MF files"
+                    "a maximum of {MAX_SOURCE_FILES} projects may be queued"
                 ));
             }
         }
@@ -319,6 +319,20 @@ mod tests {
         assert!(error.contains("only .3mf"));
         assert!(collect_source_files(vec![wrong; 201]).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_overflow_uses_stable_backend_diagnostic() {
+        let dir = fixture("folder-overflow");
+        for index in 0..=MAX_SOURCE_FILES {
+            fs::write(dir.join(format!("{index}.3mf")), b"fixture").unwrap();
+        }
+        let result = collect_source_files(vec![dir.clone()]);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "a maximum of 200 projects may be queued"
+        );
     }
 
     #[test]
