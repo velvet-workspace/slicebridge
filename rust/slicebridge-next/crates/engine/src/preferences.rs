@@ -215,11 +215,12 @@ fn read_bounded(path: &Path) -> Result<Option<String>, PreferencesError> {
 /// Creates a new file in `dir` with a name no other file uses.
 fn create_temp(dir: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
     for attempt in 0..100u32 {
-        let candidate = dir.join(format!(
-            ".{}.{}-{attempt}.tmp",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        // Keep the temporary component short even for a maximum-length destination.
+        let temp_name = format!(".slicecraft-prefs-{}-{attempt}.tmp", std::process::id());
+        if OsStr::new(&temp_name).eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let candidate = dir.join(temp_name);
         match OpenOptions::new()
             .write(true)
             .create_new(true)

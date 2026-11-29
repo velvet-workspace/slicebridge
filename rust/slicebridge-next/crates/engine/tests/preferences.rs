@@ -232,3 +232,15 @@ fn oversized_input_and_saved_value_are_refused_before_replacing_existing_file() 
         Err(PreferencesError::TooLarge { .. })
     ));
 }
+
+#[cfg(windows)]
+#[test]
+fn maximum_length_preferences_name_can_be_saved_and_replaced() {
+    let dir = TestDir::new("long-name");
+    let name = format!("{}.json", "a".repeat(250));
+    let path = dir.0.join(&name);
+    save(&path, &Preferences::default()).unwrap();
+    save(&path, &sample()).unwrap();
+    assert_eq!(load(&path).unwrap(), sample());
+    assert_eq!(dir.entries(), vec![name]);
+}
