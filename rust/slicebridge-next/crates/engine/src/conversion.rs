@@ -74,13 +74,12 @@ fn destination(ctx: &Context, path: &Path) -> Result<PathBuf, CommandError> {
         .file_name()
         .and_then(|x| x.to_str())
         .ok_or_else(|| error("invalid_destination", "Expected a file name"))?;
-    // Prevent alternate data streams and ambiguous Windows name normalization.
-    if name.contains(':')
-        || name.ends_with(' ')
-        || name.ends_with('.')
-        || !path
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("3mf"))
+    // Apply the same Windows name rules as the output planner before any I/O.
+    super::output_plan::check_output_file_name(name)
+        .map_err(|e| error("invalid_destination", e.message))?;
+    if !path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("3mf"))
     {
         return Err(error("invalid_destination", "Expected a new .3mf file"));
     }
@@ -250,6 +249,27 @@ mod tests {
         assert_eq!(err.code, "output_readback_failed");
         assert!(err.message.contains("may remain"));
         assert_eq!(kept, b"not a zip");
+    }
+
+    #[test]
+    fn direct_destination_rejects_invalid_windows_names_before_io() {
+        let ctx = Context::local();
+        let root = Path::new("missing-parent-for-output-name-test");
+        for name in [
+            "CON.3mf",
+            "aux.dot.3mf",
+            "LPT1.3mf",
+            "COM\u{00b9}.3mf",
+            "bad?.3mf",
+        ] {
+            let err = destination(&ctx, &root.join(name)).unwrap_err();
+            assert_eq!(err.code, "invalid_destination");
+            assert!(err.message.contains("Windows"), "{name}: {}", err.message);
+        }
+        let long_name = format!("{}.3mf", "a".repeat(252));
+        let err = destination(&ctx, &root.join(long_name)).unwrap_err();
+        assert_eq!(err.code, "invalid_destination");
+        assert!(err.message.contains("UTF-16"));
     }
 
     #[test]
