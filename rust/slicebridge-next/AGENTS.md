@@ -41,3 +41,11 @@ Run the affected Windows build and focused behavior tests (`cargo fmt --all`, `c
 - https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md
 
 Read the relevant upstream guidance when extending the corresponding subsystem. Owner instructions and existing VelvetOS policy remain authoritative; adapt rather than blindly import Craft-specific dependencies, contribution rules or license decisions.
+
+## Parallel work within DAY-08
+
+Owner direction 2026-11-29: maximize useful independent development without expanding the ten ChatGPT schedules or restarting legacy SliceBridge migration. DAY-08 is the sole coordinator; existing approved Dagu workers can execute multiple Windows-targeted packages concurrently when actually eligible. Do not assume a worker is approved or running.
+
+For each iteration, identify the current unproven vertical-slice gaps, choose disjoint file/component scopes, use isolated worktrees and build directories, and dispatch independently where actual capacity permits. Keep one integration owner and one typed engine registry. Reserve shared Cargo workspace, registry wiring and cross-module contracts for the integration owner; other contributors work against existing interfaces and avoid concurrent edits. Integrate tested changes in the experiment branch, verify combined behavior and refill available capacity. Do not claim parallel workers when only local worktrees/builds were used.
+
+Initial independent fronts: OEM manifest discovery and profile resolution; native GPUI UI and reusable widgets; CLI/MCP contract and readback; conversion validation/orchestration; native slicer launch/import acceptance; settings and versioned metadata when needed. These are flexible work packages, not new scheduling lanes. Choose concrete implementation slices, preserve Windows-only and no print/slicing/G-code or stable replacement boundaries. Prioritize usable real workflows over documentation-only work.
