@@ -1,0 +1,589 @@
+//! Resolves one explicit OEM profile through its `inherits` chain. Reads only the
+//! vendor JSON named by an installed manifest and bases beside it, and reports where
+//! each key came from. It judges neither printer compatibility nor conversion readiness.
+use super::{decode, error, profiles, CommandError, Context};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+/// Most profiles followed in one chain, counting the requested profile itself.
+const MAX_DEPTH: usize = 8;
+const MAX_PROFILE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Category {
+    Machine,
+    Process,
+    Filament,
+}
+
+impl Category {
+    /// The list key `profiles::catalog` reports this category under.
+    fn catalog_key(self) -> &'static str {
+        match self {
+            Category::Machine => "machines",
+            Category::Process => "processes",
+            Category::Filament => "materials",
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResolveInput {
+    /// Explicit installed vendor manifest JSON within the permitted read root.
+    manifest: PathBuf,
+    /// Which manifest list declares the profile.
+    category: Category,
+    /// Exact profile name as the manifest lists it; inheritance is applied afterwards.
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    name: String,
+    sub_path: String,
+}
+
+struct Loaded {
+    path: PathBuf,
+    name: String,
+    inherits: Option<String>,
+    object: Map<String, Value>,
+}
+
+pub(super) fn resolve(ctx: &Context, input: Value) -> Result<Value, CommandError> {
+    let input: ResolveInput = decode(input)?;
+    if input.name.trim().is_empty() {
+        return Err(error("invalid_input", "Profile name is empty"));
+    }
+    let manifest = ctx.read_file(&input.manifest)?;
+    // The catalog owns manifest validation: identity, unique names and safe sub_paths.
+    let catalog = profiles::catalog(ctx, json!({ "manifest": manifest.display().to_string() }))?;
+    let listed: Vec<Listed> = serde_json::from_value(catalog[input.category.catalog_key()].clone())
+        .map_err(|e| error("invalid_catalog", e.to_string()))?;
+    let matches: Vec<&Listed> = listed.iter().filter(|e| e.name == input.name).collect();
+    let entry = match matches.as_slice() {
+        [] => {
+            return Err(error(
+                "unknown_profile",
+                "Manifest does not list this profile",
+            ))
+        }
+        [entry] => *entry,
+        _ => {
+            return Err(error(
+                "ambiguous_profile",
+                "Manifest lists this profile name more than once",
+            ))
+        }
+    };
+
+    let vendor_dir = vendor_directory(&manifest)?;
+    let leaf = vendor_file(ctx, &vendor_dir, &vendor_dir.join(&entry.sub_path))?;
+    let chain = inheritance_chain(ctx, &vendor_dir, leaf)?;
+    if chain
+        .first()
+        .and_then(|leaf| leaf.object.get("name"))
+        .and_then(Value::as_str)
+        != Some(entry.name.as_str())
+    {
+        return Err(error(
+            "profile_identity_mismatch",
+            "Leaf name does not match the manifest entry",
+        ));
+    }
+
+    // Parent first, then child: a later (more derived) file replaces each top-level key,
+    // so arrays and nested objects are replaced whole, never merged.
+    let mut profile = Map::new();
+    let mut key_origin = Map::new();
+    for (index, loaded) in chain.iter().enumerate().rev() {
+        for (key, value) in &loaded.object {
+            if key == "inherits" {
+                continue;
+            }
+            profile.insert(key.clone(), value.clone());
+            key_origin.insert(key.clone(), json!(index));
+        }
+    }
+
+    Ok(json!({
+        "vendor": catalog["vendor"],
+        "vendor_version": catalog["version"],
+        "category": input.category,
+        "name": entry.name,
+        "manifest": manifest.display().to_string(),
+        "chain": chain.iter().enumerate().map(|(index, loaded)| json!({
+            "index": index,
+            "name": loaded.name,
+            "path": loaded.path.display().to_string(),
+            "inherits": loaded.inherits,
+        })).collect::<Vec<_>>(),
+        "key_origin": key_origin,
+        "profile": profile,
+        "compatibility": "not_evaluated",
+        "conversion_readiness": "not_validated"
+    }))
+}
+
+/// The directory holding a manifest's profiles, `<dir>/<manifest stem>/`, which is how the
+/// installed vendor tree is laid out. Canonical, so every profile can be checked against it.
+fn vendor_directory(manifest: &Path) -> Result<PathBuf, CommandError> {
+    let dir = manifest
+        .with_extension("")
+        .canonicalize()
+        .map_err(|e| error("vendor_dir_missing", e.to_string()))?;
+    if !manifest
+        .parent()
+        .is_some_and(|parent| dir.starts_with(parent) && dir != parent)
+    {
+        return Err(error(
+            "outside_vendor_dir",
+            "Vendor directory is outside the manifest directory",
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(error(
+            "vendor_dir_missing",
+            "Vendor profile directory is missing",
+        ));
+    }
+    Ok(dir)
+}
+
+/// A profile file, read through the context's read root and confined to the vendor directory.
+fn vendor_file(ctx: &Context, vendor_dir: &Path, path: &Path) -> Result<PathBuf, CommandError> {
+    let file = ctx.read_file(path)?;
+    if !file.starts_with(vendor_dir) {
+        return Err(error(
+            "outside_vendor_dir",
+            "Profile file is outside the vendor directory",
+        ));
+    }
+    Ok(file)
+}
+
+/// Follows `inherits` from the leaf until a profile names no base, leaf first.
+fn inheritance_chain(
+    ctx: &Context,
+    vendor_dir: &Path,
+    leaf: PathBuf,
+) -> Result<Vec<Loaded>, CommandError> {
+    let mut chain: Vec<Loaded> = Vec::new();
+    let mut path = leaf;
+    loop {
+        if chain.iter().any(|loaded| loaded.path == path) {
+            return Err(error(
+                "inherits_cycle",
+                "Profile inheritance loops back on itself",
+            ));
+        }
+        if chain.len() == MAX_DEPTH {
+            return Err(error(
+                "inherits_too_deep",
+                format!("Inheritance chain is deeper than {MAX_DEPTH} profiles"),
+            ));
+        }
+        let loaded = load(&path)?;
+        let base = loaded.inherits.clone();
+        chain.push(loaded);
+        match base {
+            Some(base) => path = base_profile(ctx, vendor_dir, &path, &base)?,
+            None => return Ok(chain),
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<Loaded, CommandError> {
+    let file = File::open(path).map_err(|e| error("profile_read", e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| error("profile_read", e.to_string()))?;
+    if bytes.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(error("profile_read", "Profile exceeds 4 MiB"));
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|e| error("invalid_profile", e.to_string()))?;
+    let Value::Object(object) = value else {
+        return Err(error("invalid_profile", "Profile is not a JSON object"));
+    };
+    let inherits = match object.get("inherits") {
+        None => None,
+        Some(Value::String(base)) if base.trim().is_empty() => None,
+        Some(Value::String(base)) => Some(base.clone()),
+        Some(_) => return Err(error("invalid_profile", "inherits must be a string")),
+    };
+    let name = match object.get("name").and_then(Value::as_str) {
+        Some(name) => name.to_owned(),
+        None => path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    Ok(Loaded {
+        path: path.to_path_buf(),
+        name,
+        inherits,
+        object,
+    })
+}
+
+/// The base named by `inherits`: the profile in the child's own directory whose file name is
+/// exactly that name. Names are never joined into a path, so they cannot leave that directory.
+fn base_profile(
+    ctx: &Context,
+    vendor_dir: &Path,
+    child: &Path,
+    base: &str,
+) -> Result<PathBuf, CommandError> {
+    if base.contains(['/', '\\', ':']) || base == "." || base == ".." {
+        return Err(error(
+            "unsafe_name",
+            "inherits must name a profile, not a path",
+        ));
+    }
+    let Some(directory) = child.parent() else {
+        return Err(error("missing_base", "Child profile has no directory"));
+    };
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(|e| error("profile_read", e.to_string()))? {
+        let path = entry
+            .map_err(|e| error("profile_read", e.to_string()))?
+            .path();
+        let is_json = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        if is_json
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(base))
+        {
+            matches.push(path);
+        }
+    }
+    match matches.as_slice() {
+        [] => Err(error(
+            "missing_base",
+            format!("No base profile named {base:?} beside its child"),
+        )),
+        [path] if path.file_stem().and_then(|stem| stem.to_str()) == Some(base) => {
+            vendor_file(ctx, vendor_dir, path)
+        }
+        [_] => Err(error(
+            "missing_base",
+            format!("No base profile named {base:?}; only a name differing in letter case exists"),
+        )),
+        _ => Err(error(
+            "ambiguous_base",
+            format!("More than one base profile matches {base:?}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A temporary vendor tree: `<root>/Vendor.json` plus `<root>/Vendor/process/`.
+    struct Tree {
+        root: PathBuf,
+    }
+
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("slicecraft-resolve-{tag}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir_all(root.join("Vendor").join("process")).unwrap();
+            Self { root }
+        }
+
+        fn profile(&self, name: &str, body: &str) {
+            let path = self
+                .root
+                .join("Vendor")
+                .join("process")
+                .join(format!("{name}.json"));
+            fs::write(path, body).unwrap();
+        }
+
+        /// Writes a manifest listing `names` as process profiles and returns its path.
+        fn manifest(&self, names: &[&str]) -> PathBuf {
+            let entries: Vec<Value> = names
+                .iter()
+                .map(|name| json!({ "name": name, "sub_path": format!("process/{name}.json") }))
+                .collect();
+            let manifest = json!({
+                "name": "Vendor", "version": "1", "machine_model_list": [],
+                "machine_list": [], "process_list": entries, "filament_list": []
+            });
+            let path = self.root.join("Vendor.json");
+            fs::write(&path, manifest.to_string()).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn resolve_process(ctx: &Context, manifest: &Path, name: &str) -> Result<Value, CommandError> {
+        resolve(
+            ctx,
+            json!({ "manifest": manifest, "category": "process", "name": name }),
+        )
+    }
+
+    fn code(result: Result<Value, CommandError>) -> &'static str {
+        result.unwrap_err().code
+    }
+
+    #[test]
+    fn child_overrides_parent_by_top_level_key_and_arrays_replace() {
+        let tree = Tree::new("precedence");
+        tree.profile(
+            "Root",
+            r#"{"name":"Root","a":"root-a","b":"root-b","c":"root-c","list":[1,2,3],"nested":{"x":1,"y":2}}"#,
+        );
+        tree.profile(
+            "Mid",
+            r#"{"name":"Mid","inherits":"Root","b":"mid-b","c":"mid-c"}"#,
+        );
+        tree.profile(
+            "Leaf",
+            r#"{"name":"Leaf","inherits":"Mid","c":"leaf-c","list":[9],"nested":{"z":3}}"#,
+        );
+        let manifest = tree.manifest(&["Leaf"]);
+        let value = resolve_process(&Context::local(), &manifest, "Leaf").unwrap();
+
+        let profile = &value["profile"];
+        assert_eq!(profile["a"], "root-a");
+        assert_eq!(profile["b"], "mid-b");
+        assert_eq!(profile["c"], "leaf-c");
+        assert_eq!(profile["list"], json!([9]));
+        assert_eq!(profile["nested"], json!({ "z": 3 }));
+        assert!(profile.get("inherits").is_none());
+        assert_eq!(value["key_origin"]["a"], 2);
+        assert_eq!(value["key_origin"]["b"], 1);
+        assert_eq!(value["key_origin"]["c"], 0);
+        let names: Vec<&str> = value["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| link["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Leaf", "Mid", "Root"]);
+        assert_eq!(value["compatibility"], "not_evaluated");
+        assert_eq!(value["conversion_readiness"], "not_validated");
+    }
+
+    #[test]
+    fn a_manifest_cannot_claim_a_different_leaf_identity() {
+        let tree = Tree::new("identity");
+        tree.profile("Named", r#"{"name":"Different"}"#);
+        let manifest = tree.manifest(&["Named"]);
+        assert_eq!(
+            code(resolve_process(&Context::local(), &manifest, "Named")),
+            "profile_identity_mismatch"
+        );
+    }
+
+    #[test]
+    fn missing_and_unknown_profiles_are_reported() {
+        let tree = Tree::new("missing");
+        tree.profile("Orphan", r#"{"name":"Orphan","inherits":"Nowhere"}"#);
+        let manifest = tree.manifest(&["Orphan"]);
+        let ctx = Context::local();
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Orphan")),
+            "missing_base"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Absent")),
+            "unknown_profile"
+        );
+    }
+
+    #[test]
+    fn inheritance_cycles_are_rejected() {
+        let tree = Tree::new("cycles");
+        tree.profile("Ping", r#"{"name":"Ping","inherits":"Pong"}"#);
+        tree.profile("Pong", r#"{"name":"Pong","inherits":"Ping"}"#);
+        tree.profile("Self", r#"{"name":"Self","inherits":"Self"}"#);
+        let manifest = tree.manifest(&["Ping", "Pong", "Self"]);
+        let ctx = Context::local();
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Ping")),
+            "inherits_cycle"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Self")),
+            "inherits_cycle"
+        );
+    }
+
+    #[test]
+    fn inheritance_depth_is_bounded() {
+        let tree = Tree::new("depth");
+        // Deep0 -> Deep1 -> ... -> Deep8: nine profiles, one more than the limit.
+        let names: Vec<String> = (0..=MAX_DEPTH).map(|i| format!("Deep{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let body = match names.get(i + 1) {
+                Some(base) => format!(r#"{{"name":"{name}","inherits":"{base}"}}"#),
+                None => format!(r#"{{"name":"{name}"}}"#),
+            };
+            tree.profile(name, &body);
+        }
+        let manifest = tree.manifest(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let ctx = Context::local();
+        let value = resolve_process(&ctx, &manifest, "Deep1").unwrap();
+        assert_eq!(value["chain"].as_array().unwrap().len(), MAX_DEPTH);
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Deep0")),
+            "inherits_too_deep"
+        );
+    }
+
+    #[test]
+    fn unsafe_base_names_and_malformed_bases_are_rejected() {
+        let tree = Tree::new("unsafe");
+        tree.profile(
+            "Escapee",
+            r#"{"name":"Escapee","inherits":"../Vendor/process/Root"}"#,
+        );
+        tree.profile("Broken", r#"{"name":"Broken","inherits":"Torn"}"#);
+        tree.profile("Torn", "{ not json");
+        let manifest = tree.manifest(&["Escapee", "Broken"]);
+        let ctx = Context::local();
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Escapee")),
+            "unsafe_name"
+        );
+        assert_eq!(
+            code(resolve_process(&ctx, &manifest, "Broken")),
+            "invalid_profile"
+        );
+    }
+
+    #[test]
+    fn manifest_traversal_and_outside_files_are_refused() {
+        let tree = Tree::new("escape");
+        fs::write(tree.root.join("Outside.json"), r#"{"name":"Outside"}"#).unwrap();
+        let manifest = json!({
+            "name": "Vendor", "version": "1", "machine_model_list": [], "machine_list": [],
+            "process_list": [{ "name": "Outside", "sub_path": "../Outside.json" }],
+            "filament_list": []
+        });
+        let path = tree.root.join("Vendor.json");
+        fs::write(&path, manifest.to_string()).unwrap();
+        assert_eq!(
+            code(resolve_process(&Context::local(), &path, "Outside")),
+            "invalid_catalog"
+        );
+
+        // A file that exists but sits outside the vendor directory is refused directly.
+        let vendor_dir = tree.root.join("Vendor").canonicalize().unwrap();
+        let outside = tree.root.join("Outside.json");
+        assert_eq!(
+            code(vendor_file(&Context::local(), &vendor_dir, &outside)),
+            "outside_vendor_dir"
+        );
+    }
+
+    #[test]
+    fn confined_read_root_blocks_manifests_outside_it() {
+        let tree = Tree::new("confined");
+        tree.profile("Solo", r#"{"name":"Solo"}"#);
+        let manifest = tree.manifest(&["Solo"]);
+        let allowed = tree.root.join("Vendor");
+        let narrow = Context::confined(&allowed, &allowed).unwrap();
+        assert_eq!(
+            code(resolve_process(&narrow, &manifest, "Solo")),
+            "outside_read_root"
+        );
+        let wide = Context::confined(&tree.root, &tree.root).unwrap();
+        assert!(resolve_process(&wide, &manifest, "Solo").is_ok());
+    }
+
+    #[test]
+    fn unknown_input_fields_are_rejected() {
+        let tree = Tree::new("input");
+        tree.profile("Solo", r#"{"name":"Solo"}"#);
+        let manifest = tree.manifest(&["Solo"]);
+        let result = resolve(
+            &Context::local(),
+            json!({ "manifest": manifest, "category": "process", "name": "Solo", "extra": true }),
+        );
+        assert_eq!(code(result), "invalid_input");
+    }
+
+    /// Reads the installed Anycubic tree when it is present; skipped otherwise.
+    #[test]
+    fn installed_anycubic_examples_resolve_their_inheritance() {
+        let manifest =
+            Path::new(r"C:\Program Files\AnycubicSlicerNext\resources\profiles\Anycubic.json");
+        if !manifest.is_file() {
+            return;
+        }
+        let ctx = Context::local();
+        let process = resolve(
+            &ctx,
+            json!({
+                "manifest": manifest, "category": "process",
+                "name": "0.20mm Standard @Anycubic Kobra 3 0.4 nozzle"
+            }),
+        )
+        .unwrap();
+        let names: Vec<&str> = process["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| link["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            &names[..2],
+            [
+                "0.20mm Standard @Anycubic Kobra 3 0.4 nozzle",
+                "fdm_process_common"
+            ]
+        );
+        assert_eq!(process["profile"]["layer_height"], "0.2");
+
+        let filament = resolve(
+            &ctx,
+            json!({
+                "manifest": manifest, "category": "filament",
+                "name": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle"
+            }),
+        )
+        .unwrap();
+        let names: Vec<&str> = filament["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| link["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            &names[..2],
+            [
+                "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+                "Anycubic PLA @acbase"
+            ]
+        );
+        assert_eq!(filament["profile"]["filament_type"], json!(["PLA"]));
+    }
+}
