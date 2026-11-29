@@ -2,7 +2,7 @@
 
 SliceCraft is the independent, Windows-first, native Rust experiment for converting editable 3MF projects between slicer/printer ecosystems. It is inspired by the engineering discipline of Craft Anything and the ArtCraft family; it is not an official member, fork, or port of that family. SliceBridge stable and its previous Rust Alpha remain untouched and serve only as functional references and sources of proven first-party libraries. Kaneo Software #46 and the owner govern scope; only DAY-08 works on SliceCraft.
 
-## Binding owner decision ? Orca Family First (2026-11-29)
+## Binding owner decision - Orca Family First (2026-11-29)
 
 Decision ID: `OWNER_ORCA_FAMILY_SHARED_ENGINE_20261129_V1`. This supersedes earlier vendor-by-vendor implementation plans, including standalone Anycubic PR #201. Use one shared Orca-family conversion path for OrcaSlicer and its compatible derivatives (Anycubic Slicer Next, Snapmaker Orca, Flashforge/Flash Studio, Elegoo Orca, QIDIStudio). The old Prusa-based Anycubic Slicer is not assumed to be an Orca derivative.
 
