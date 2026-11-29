@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 mod batch;
 mod conversion;
 mod discovery;
+mod intake;
 pub mod job_state;
 pub mod preferences;
 mod profile_resolve;
@@ -153,6 +154,22 @@ fn inspect_details(ctx: &Context, value: Value) -> Result<Value, CommandError> {
     serde_json::to_value(details).map_err(|e| error("serialization_failed", e.to_string()))
 }
 
+fn intake_sources(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: intake::IntakeInput = decode(value)?;
+    let result = if let Some(root) = ctx.read_root.as_deref() {
+        intake::collect_sources_scoped(input, Some(root))
+    } else {
+        intake::collect_sources(input)
+    }
+    .map_err(|_| {
+        error(
+            "invalid_input",
+            "Select 1 to 200 explicit file or folder paths",
+        )
+    })?;
+    serde_json::to_value(result).map_err(|e| error("serialization_failed", e.to_string()))
+}
+
 fn list(_: &Context, value: Value) -> Result<Value, CommandError> {
     let _: Empty = decode(value)?;
     Ok(json!(tools()))
@@ -214,6 +231,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: false,
         schema: schema::<settings_commands::SaveInput>,
         run: settings_commands::save,
+    },
+    ToolSpec {
+        id: "project_intake",
+        summary: "Collect explicit 3MF file and nonrecursive folder selections with per-item receipts; no content validation or writes",
+        read_only: true,
+        schema: schema::<intake::IntakeInput>,
+        run: intake_sources,
     },
     ToolSpec {
         id: "project_plan",

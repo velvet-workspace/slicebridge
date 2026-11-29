@@ -29,6 +29,7 @@ pub enum IntakeStatus {
     Missing,
     ReparsePoint,
     InvalidPath,
+    OutsideReadRoot,
     LimitExceeded,
     IoError,
 }
@@ -77,12 +78,63 @@ fn io_rejection(error: std::io::Error) -> Rejection {
     (status, error.to_string())
 }
 
-fn checked_metadata(path: &Path) -> Result<Metadata, Rejection> {
+#[cfg(windows)]
+fn lexically_within(path: &Path, root: &Path) -> bool {
+    use std::{ffi::OsStr, path::Prefix};
+    fn parts(path: &Path) -> Option<(u8, Vec<&OsStr>)> {
+        let mut components = path.components();
+        let drive = match components.next()? {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive.to_ascii_uppercase(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if components.next()? != Component::RootDir {
+            return None;
+        }
+        let names = components
+            .map(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((drive, names))
+    }
+    let (Some((drive, names)), Some((root_drive, root_names))) = (parts(path), parts(root)) else {
+        return false;
+    };
+    drive == root_drive
+        && names.len() >= root_names.len()
+        && names.iter().zip(root_names).all(|(name, prefix)| {
+            *name == prefix
+                || name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&prefix.to_string_lossy())
+        })
+}
+
+#[cfg(not(windows))]
+fn lexically_within(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+fn outside_root() -> Rejection {
+    (
+        IntakeStatus::OutsideReadRoot,
+        "Selection is outside the automation read root".into(),
+    )
+}
+
+fn checked_metadata(
+    path: &Path,
+    read_root: Option<&Path>,
+) -> Result<(Metadata, PathBuf), Rejection> {
     let invalid = || {
         (
-        IntakeStatus::InvalidPath,
-        "Expected an explicit absolute drive path with no parent traversal or alternate streams".into(),
-    )
+            IntakeStatus::InvalidPath,
+            "Expected an explicit absolute drive path with no parent traversal or alternate streams".into(),
+        )
     };
     if !path.is_absolute() || path.components().count() > MAX_PATH_COMPONENTS {
         return Err(invalid());
@@ -95,17 +147,23 @@ fn checked_metadata(path: &Path) -> Result<Metadata, Rejection> {
     ) {
         return Err(invalid());
     }
-
-    let mut prefix = PathBuf::new();
-    let mut final_metadata = None;
+    // Validate the entire spelling, then deny unauthorized selections before
+    // looking up any metadata or enumerating a directory.
     for component in path.components() {
         match component {
             Component::ParentDir | Component::CurDir => return Err(invalid()),
             Component::Normal(name) if name.to_string_lossy().contains(':') => {
-                return Err(invalid());
+                return Err(invalid())
             }
             _ => {}
         }
+    }
+    if read_root.is_some_and(|root| !lexically_within(path, root)) {
+        return Err(outside_root());
+    }
+    let mut prefix = PathBuf::new();
+    let mut final_metadata = None;
+    for component in path.components() {
         prefix.push(component.as_os_str());
         if matches!(component, Component::Prefix(_)) {
             continue;
@@ -119,7 +177,14 @@ fn checked_metadata(path: &Path) -> Result<Metadata, Rejection> {
         }
         final_metadata = Some(metadata);
     }
-    final_metadata.ok_or_else(invalid)
+    let metadata = final_metadata.ok_or_else(invalid)?;
+    let canonical = fs::canonicalize(path).map_err(io_rejection)?;
+    // Confirm the actual resolved path as well as the requested spelling.
+    // This is still a snapshot check, not a race-proof filesystem sandbox.
+    if read_root.is_some_and(|root| !canonical.starts_with(root)) {
+        return Err(outside_root());
+    }
+    Ok((metadata, canonical))
 }
 
 fn item(
@@ -146,6 +211,7 @@ fn collect_file(
     selection: &Path,
     candidate: &Path,
     metadata: Metadata,
+    canonical: PathBuf,
     seen: &mut HashSet<PathBuf>,
 ) -> IntakeItem {
     if !metadata.is_file()
@@ -162,10 +228,7 @@ fn collect_file(
             ),
         );
     }
-    let canonical = match fs::canonicalize(candidate) {
-        Ok(path) => path,
-        Err(error) => return reject(selection, candidate, io_rejection(error)),
-    };
+
     if seen.contains(&canonical) {
         return item(
             selection,
@@ -227,6 +290,14 @@ fn directory_entries(path: &Path, remaining: &mut usize) -> Result<Vec<PathBuf>,
 /// Never descend into child directories, write source files, or silently truncate a folder.
 /// A canonical-path duplicate is not a claim of physical hard-link identity.
 pub fn collect_sources(input: IntakeInput) -> Result<IntakeResult, IntakeError> {
+    collect_sources_scoped(input, None)
+}
+
+/// The caller supplies a canonical authorized read root, if confined.
+pub fn collect_sources_scoped(
+    input: IntakeInput,
+    read_root: Option<&Path>,
+) -> Result<IntakeResult, IntakeError> {
     if input.selections.is_empty() || input.selections.len() > MAX_SELECTIONS {
         return Err(IntakeError::InvalidSelectionCount);
     }
@@ -234,9 +305,9 @@ pub fn collect_sources(input: IntakeInput) -> Result<IntakeResult, IntakeError> 
     let mut items = Vec::new();
     let mut remaining = MAX_SCANNED_ENTRIES;
     for selection in input.selections {
-        match checked_metadata(&selection) {
+        match checked_metadata(&selection, read_root) {
             Err(error) => items.push(reject(&selection, &selection, error)),
-            Ok(metadata) if metadata.is_dir() => {
+            Ok((metadata, _)) if metadata.is_dir() => {
                 match directory_entries(&selection, &mut remaining) {
                     Err(error) => items.push(reject(&selection, &selection, error)),
                     Ok(entries) if entries.is_empty() => items.push(reject(
@@ -246,10 +317,10 @@ pub fn collect_sources(input: IntakeInput) -> Result<IntakeResult, IntakeError> 
                     )),
                     Ok(entries) => {
                         for candidate in entries {
-                            let receipt = match checked_metadata(&candidate) {
-                                Ok(metadata) => {
-                                    collect_file(&selection, &candidate, metadata, &mut seen)
-                                }
+                            let receipt = match checked_metadata(&candidate, read_root) {
+                                Ok((metadata, canonical)) => collect_file(
+                                    &selection, &candidate, metadata, canonical, &mut seen,
+                                ),
                                 Err(error) => reject(&selection, &candidate, error),
                             };
                             items.push(receipt);
@@ -257,7 +328,9 @@ pub fn collect_sources(input: IntakeInput) -> Result<IntakeResult, IntakeError> 
                     }
                 }
             }
-            Ok(metadata) => items.push(collect_file(&selection, &selection, metadata, &mut seen)),
+            Ok((metadata, canonical)) => items.push(collect_file(
+                &selection, &selection, metadata, canonical, &mut seen,
+            )),
         }
     }
     Ok(IntakeResult {
