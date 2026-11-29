@@ -70,6 +70,22 @@ fn main() -> ExitCode {
             println!("{}", json!(tools()));
             ExitCode::SUCCESS
         }
+        [command, name] if command == "help" || command == "schema" => {
+            let canonical = name.replace('-', "_");
+            match tools()
+                .into_iter()
+                .find(|tool| tool["name"].as_str() == Some(canonical.as_str()))
+            {
+                Some(tool) => {
+                    println!("{tool}");
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("{}", json!({"code":"unknown_command","message":name}));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [command, name, input] if command == "call" => {
             let value: Value = match serde_json::from_str(input) {
                 Ok(value) => value,
@@ -78,7 +94,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match call(&Context::local(), name, value) {
+            match call(&Context::local(), &name.replace('-', "_"), value) {
                 Ok(value) => {
                     println!("{value}");
                     ExitCode::SUCCESS
@@ -109,7 +125,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("Usage: slicebridge-next-cli commands | call <id> <json> | mcp --automation-read-root <dir> --automation-write-root <dir>");
+            eprintln!("Usage: slicebridge-next-cli commands | help <id> | call <id> <json> | mcp --automation-read-root <dir> --automation-write-root <dir>");
             ExitCode::FAILURE
         }
     }
