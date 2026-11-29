@@ -149,9 +149,23 @@ impl SliceBridgeWindow {
             cx.notify();
             return;
         }
+        self.open_settings_from_readback(reply["data"].clone(), cx);
+    }
+
+    // Opening settings can observe preferences changed by CLI/MCP. Keep the
+    // main target selection consistent with that same authoritative readback.
+    fn open_settings_from_readback(&mut self, settings: Value, cx: &mut Context<Self>) {
         self.settings_recovery_pending = false;
         self.settings_recovery_error.clear();
-        self.settings_loaded = reply["data"].clone();
+        self.settings_loaded = settings;
+        let discovered = self.commands.execute("profiles.discover", &json!({}));
+        let ready = ready_after_settings_change(
+            &mut self.ready_profiles,
+            &discovered,
+            &self.settings_loaded,
+            self.source_nozzle.as_deref(),
+        );
+        self.set_ready_oem_targets(ready);
         self.settings_target = "u1".into();
         self.settings_material = "PLA".into();
         self.settings_draft = self.settings_loaded["printers"]["u1"].clone();
@@ -298,15 +312,9 @@ impl SliceBridgeWindow {
             message.push(' ');
             message.push_str(&self.locale.text("backupSaved").replace("{path}", path));
         }
-        let discovered = self.commands.execute("profiles.discover", &json!({}));
-        let ready = ready_after_settings_change(
-            &mut self.ready_profiles,
-            &discovered,
-            &reply["data"]["settings"],
-            self.source_nozzle.as_deref(),
-        );
-        self.set_ready_oem_targets(ready);
-        self.open_settings(cx);
+        // Recovery already returned the persisted settings. Use the same
+        // dialog/readiness projection without a second settings.get request.
+        self.open_settings_from_readback(reply["data"]["settings"].clone(), cx);
         self.last_message = message;
         cx.notify();
     }
