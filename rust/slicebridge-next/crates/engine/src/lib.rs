@@ -1,0 +1,228 @@
+//! Transport-independent command registry for the new SliceBridge experiment.
+//! All surfaces call the same handlers; no UI toolkit dependency here.
+use schemars::{schema_for, JsonSchema};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize)]
+pub struct CommandError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn error(code: &'static str, message: impl Into<String>) -> CommandError {
+    CommandError {
+        code,
+        message: message.into(),
+    }
+}
+
+pub struct Context {
+    read_root: Option<PathBuf>,
+}
+
+impl Context {
+    pub fn local() -> Self {
+        Self { read_root: None }
+    }
+
+    pub fn confined(read_root: &Path, write_root: &Path) -> Result<Self, CommandError> {
+        fn directory(path: &Path) -> Result<PathBuf, CommandError> {
+            let path = path
+                .canonicalize()
+                .map_err(|e| error("root", e.to_string()))?;
+            if !path.is_dir() {
+                return Err(error("root", "Expected a directory"));
+            }
+            Ok(path)
+        }
+        let read_root = directory(read_root)?;
+        // Require an explicit write scope at MCP entry even before write commands exist.
+        let _write_root = directory(write_root)?;
+        Ok(Self {
+            read_root: Some(read_root),
+        })
+    }
+
+    fn read_file(&self, path: &Path) -> Result<PathBuf, CommandError> {
+        let path = path
+            .canonicalize()
+            .map_err(|e| error("file", e.to_string()))?;
+        if self
+            .read_root
+            .as_ref()
+            .is_some_and(|root| !path.starts_with(root))
+        {
+            return Err(error(
+                "outside_read_root",
+                "File is outside the automation read root",
+            ));
+        }
+        if !path.is_file() {
+            return Err(error("file", "Expected a regular file"));
+        }
+        Ok(path)
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InspectInput {
+    /// Path to an editable 3MF project.
+    source: PathBuf,
+}
+
+#[derive(Serialize)]
+struct InspectResult {
+    vertices: u64,
+    triangles: u64,
+    objects: u64,
+    instances: u64,
+    slice_caches: u64,
+    printer_model: String,
+}
+
+type Handler = fn(&Context, Value) -> Result<Value, CommandError>;
+
+pub struct ToolSpec {
+    pub id: &'static str,
+    pub summary: &'static str,
+    pub read_only: bool,
+    schema: fn() -> Value,
+    run: Handler,
+}
+
+fn schema<T: JsonSchema>() -> Value {
+    json!(schema_for!(T))
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T, CommandError> {
+    serde_json::from_value(value).map_err(|e| error("invalid_input", e.to_string()))
+}
+
+fn inspect(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: InspectInput = decode(value)?;
+    let path = ctx.read_file(&input.source)?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"))
+    {
+        return Err(error("invalid_input", "Expected a .3mf file"));
+    }
+    let facts =
+        slicebridge_3mf_probe::inspect_package(path).map_err(|e| error("inspection_failed", e))?;
+    Ok(json!(InspectResult {
+        vertices: facts.vertices,
+        triangles: facts.triangles,
+        objects: facts.objects,
+        instances: facts.instances,
+        slice_caches: facts.slice_caches,
+        printer_model: facts.printer_model,
+    }))
+}
+
+fn list(_: &Context, value: Value) -> Result<Value, CommandError> {
+    let _: Empty = decode(value)?;
+    Ok(json!(tools()))
+}
+
+static REGISTRY: &[ToolSpec] = &[
+    ToolSpec {
+        id: "commands_list",
+        summary: "Discover registered commands",
+        read_only: true,
+        schema: schema::<Empty>,
+        run: list,
+    },
+    ToolSpec {
+        id: "project_inspect",
+        summary: "Inspect editable 3MF geometry without changing the source",
+        read_only: true,
+        schema: schema::<InspectInput>,
+        run: inspect,
+    },
+];
+
+pub fn tools() -> Vec<Value> {
+    REGISTRY
+        .iter()
+        .map(|spec| {
+            json!({
+                "name": spec.id, "description": spec.summary,
+                "inputSchema": (spec.schema)(),
+                "annotations": { "readOnlyHint": spec.read_only }
+            })
+        })
+        .collect()
+}
+
+pub fn call(ctx: &Context, id: &str, input: Value) -> Result<Value, CommandError> {
+    let spec = REGISTRY
+        .iter()
+        .find(|spec| spec.id == id)
+        .ok_or_else(|| error("unknown_command", id))?;
+    (spec.run)(ctx, input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf")
+            .canonicalize()
+            .unwrap()
+    }
+
+    #[test]
+    fn reads_real_project_without_modifying_it() {
+        let source = fixture();
+        let before = std::fs::read(&source).unwrap();
+        let result = call(
+            &Context::local(),
+            "project_inspect",
+            json!({"source": source}),
+        )
+        .unwrap();
+        assert!(result["vertices"].as_u64().unwrap() > 0);
+        assert!(result["triangles"].as_u64().unwrap() > 0);
+        assert_eq!(std::fs::read(source).unwrap(), before);
+    }
+
+    #[test]
+    fn discovery_and_dispatch_share_the_registry() {
+        let listed = call(&Context::local(), "commands_list", json!({})).unwrap();
+        assert_eq!(listed, json!(tools()));
+        assert_eq!(
+            call(&Context::local(), "not_registered", json!({}))
+                .unwrap_err()
+                .code,
+            "unknown_command"
+        );
+        assert_eq!(
+            call(&Context::local(), "project_inspect", json!({}))
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+    }
+
+    #[test]
+    fn confined_context_rejects_outside_source() {
+        let source = fixture();
+        let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ctx = Context::confined(own, own).unwrap();
+        assert_eq!(
+            call(&ctx, "project_inspect", json!({"source": source}))
+                .unwrap_err()
+                .code,
+            "outside_read_root"
+        );
+    }
+}
