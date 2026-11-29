@@ -124,7 +124,16 @@ fn serve(ctx: &Context) -> io::Result<()> {
 // Windows callers submit large batch selections without the argv length limit.
 fn parse_call_input(input: &str, reader: impl io::Read) -> serde_json::Result<Value> {
     if input == "-" {
-        serde_json::from_reader(reader)
+        // Windows PowerShell 5.1 writes UTF-8 request files with a BOM.
+        // Consume only the initial UTF-8 signature; keep streaming the rest.
+        let mut reader = reader;
+        let mut prefix = Vec::with_capacity(3);
+        io::Read::read_to_end(&mut io::Read::take(&mut reader, 3), &mut prefix)
+            .map_err(serde_json::Error::io)?;
+        if prefix == [0xef, 0xbb, 0xbf] {
+            prefix.clear();
+        }
+        serde_json::from_reader(io::Read::chain(prefix.as_slice(), reader))
     } else {
         serde_json::from_str(input)
     }
@@ -218,6 +227,17 @@ mod call_input_tests {
         let bytes = serde_json::to_vec(&expected).unwrap();
         assert!(bytes.len() > 32_767);
         assert_eq!(parse_call_input("-", bytes.as_slice()).unwrap(), expected);
+    }
+
+    #[test]
+    fn stdin_accepts_windows_utf8_bom_only_at_start() {
+        let expected = json!({"source": "D:/projects/\u{05de}\u{05d5}\u{05d3}\u{05dc}.3mf"});
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(serde_json::to_vec(&expected).unwrap());
+        assert_eq!(parse_call_input("-", bytes.as_slice()).unwrap(), expected);
+        assert!(parse_call_input("-", [0xef, 0xbb, 0xbf].as_slice()).is_err());
+        assert!(parse_call_input("-", b"{}\xef\xbb\xbf".as_slice()).is_err());
+        assert!(parse_call_input("-", b"\xef\xbb\xbf\xef\xbb\xbf{}".as_slice()).is_err());
     }
 
     #[test]
