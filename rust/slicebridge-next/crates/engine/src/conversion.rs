@@ -122,16 +122,89 @@ pub(super) fn convert(ctx: &Context, value: Value) -> Result<Value, CommandError
     let bundle = bundle(ctx, &input.bundle)?;
     let receipt = slicebridge_3mf_probe::convert_native_autonomous(&bundle, &source, &output)
         .map_err(|e| error("conversion_failed", e))?;
+    let readback = output_readback(&output)?;
     Ok(json!({
         "destination": output,
         "target": bundle["target"],
-        "receipt": receipt
+        "receipt": receipt,
+        "readback": readback
+    }))
+}
+
+/// Re-open the newly written destination and report what the package actually
+/// contains. This is a container/geometry-count readback only: it does not
+/// claim identical geometry or that a native slicer can import the file. On
+/// failure the output is left in place; it is never deleted or overwritten.
+fn output_readback(output: &Path) -> Result<Value, CommandError> {
+    let failed = |reason: String| {
+        error(
+            "output_readback_failed",
+            format!("{reason}; the output may remain at {}", output.display()),
+        )
+    };
+    let facts = slicebridge_3mf_probe::inspect_package(output)
+        .map_err(|e| failed(format!("Cannot read back converted output: {e}")))?;
+    if facts.slice_caches != 0 {
+        return Err(failed(format!(
+            "Converted output still contains {} slice cache entries",
+            facts.slice_caches
+        )));
+    }
+    Ok(json!({
+        "vertices": facts.vertices,
+        "triangles": facts.triangles,
+        "objects": facts.objects,
+        "instances": facts.instances,
+        "printer_model": facts.printer_model,
+        "slice_caches": facts.slice_caches
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_rejects_cached_source_and_accepts_actual_cache_free_copy() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf")
+            .canonicalize()
+            .unwrap();
+        let before = fs::read(&fixture).unwrap();
+        let facts = slicebridge_3mf_probe::inspect_package(&fixture).unwrap();
+        assert_eq!(facts.slice_caches, 3);
+        let err = output_readback(&fixture).unwrap_err();
+        assert_eq!(err.code, "output_readback_failed");
+        assert!(err.message.contains("slice cache"));
+
+        let dest = std::env::temp_dir().join(format!("next-cachefree-{}.3mf", std::process::id()));
+        let removed = slicebridge_3mf_probe::strip_slice_cache(&fixture, &dest).unwrap();
+        let result = output_readback(&dest);
+        fs::remove_file(&dest).unwrap();
+        assert!(removed > 0);
+        let readback = result.unwrap();
+        assert_eq!(readback["vertices"], facts.vertices);
+        assert_eq!(readback["triangles"], facts.triangles);
+        assert_eq!(readback["objects"], facts.objects);
+        assert_eq!(readback["instances"], facts.instances);
+        assert_eq!(readback["printer_model"], facts.printer_model);
+        assert_eq!(readback["slice_caches"], 0);
+        assert!(facts.vertices > 0 && facts.triangles > 0);
+        assert_eq!(fs::read(&fixture).unwrap(), before);
+    }
+
+    #[test]
+    fn readback_of_unreadable_output_reports_error_and_keeps_file() {
+        let bad = std::env::temp_dir().join(format!("next-readback-{}.3mf", std::process::id()));
+        fs::write(&bad, b"not a zip").unwrap();
+        let result = output_readback(&bad);
+        let kept = fs::read(&bad).unwrap();
+        fs::remove_file(&bad).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "output_readback_failed");
+        assert!(err.message.contains("may remain"));
+        assert_eq!(kept, b"not a zip");
+    }
 
     #[test]
     fn existing_destination_and_outside_root_are_refused() {
