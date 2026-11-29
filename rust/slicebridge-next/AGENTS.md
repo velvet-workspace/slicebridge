@@ -2,6 +2,15 @@
 
 SliceCraft is the independent, Windows-first, native Rust experiment for converting editable 3MF projects between slicer/printer ecosystems. It is inspired by the engineering discipline of Craft Anything and the ArtCraft family; it is not an official member, fork, or port of that family. SliceBridge stable and its previous Rust Alpha remain untouched and serve only as functional references and sources of proven first-party libraries. Kaneo Software #46 and the owner govern scope; only DAY-08 works on SliceCraft.
 
+## Binding owner decision - Orca Family First (2026-11-29)
+
+Decision ID: `OWNER_ORCA_FAMILY_SHARED_ENGINE_20261129_V1`. This supersedes earlier vendor-by-vendor implementation plans, including standalone Anycubic PR #201. Use one shared Orca-family conversion path for OrcaSlicer and its compatible derivatives (Anycubic Slicer Next, Snapmaker Orca, Flashforge/Flash Studio, Elegoo Orca, QIDIStudio). The old Prusa-based Anycubic Slicer is not assumed to be an Orca derivative.
+
+- Reuse the existing first-party SliceBridge Orca behavior, tests and proven Rust core (`engine/bridge/orca.go`, `native/presets/`, `../3mf-probe/`) as the behavioral reference, not as a new Go runtime dependency. Generalize installed OEM discovery, inheritance, profile validation, bundle assembly, planning and conversion behind one shared engine and command registry. The earlier Rust Flash Studio-only generic-Orca gate is an implementation gap, not a format-level reason to fork the engine.
+- Do not create separate full brand/model adapters, engines, or parallel vendor command families. Only introduce narrow, evidence-led vendor/model corrections when a reproduced real incompatibility and focused regression test justify them; preserve already-proven QIDI/Snapmaker/Flashforge/Elegoo behavior. Do not weaken validation, spoof target identity or invent physical tool counts, profile settings or material data.
+- OWNER_ANYCUBIC_DISCOVERY_ONLY_20261129_V2: Anycubic Slicer Next was installed solely as a previously absent slicer to verify generic automatic discovery and ingestion of original installed OEM machine/process/material profiles, nozzle identity and inheritance. It is not a priority conversion target, separate adapter, family-wide test campaign or product delivery gate. Reuse existing discovery/resolution/default evidence; perform one focused discovery check only if a genuine gap remains. No Kobra 3 conversion milestone or exhaustive vendor/model matrix. Continue shared product workflows; add narrow compatibility fixes and targeted regression tests only for reproduced failures. Preserve original data and distinguish archive readback from native GUI import. Reuse useful PR #201 evidence selectively, not its standalone adapter.
+- Redirect conflicting work at safe checkpoints, preserve useful artifacts, and keep unrelated GPUI, batch, settings and other independent work progressing. No new lane, release, stable/legacy changes, main merge, slicing/G-code/printing, or spending.
+
 ## Development doctrine
 
 - Rust-native desktop; GPUI is the initial UI choice, subject to actual Windows usability/build evidence. No WebView, Wails, or duplicate frontend business logic. Add wgpu only for a real graphics requirement.
@@ -24,7 +33,7 @@ Current workspace: `rust/slicebridge-next/` on `feat/slicebridge-native-rebuild-
 - Future native UI crate depends on the engine, never the reverse.
 - `../3mf-probe/`: existing first-party conversion library.
 - `smoke_conversion_windows.py`: actual conversion acceptance; currently an explicit OEM bundle is required.
-- New provider fixture: Anycubic Slicer Next 2.0.0.7 on Chris, installed and verified; use its real profiles and vendor examples to develop generic discovery and import. Do not copy vendor profiles into the repo.
+- New provider fixture: Anycubic Slicer Next 2.0.0.7 on Chris, installed and verified; use its real profiles solely as a new-installation discovery and OEM-ingestion fixture, not a separate conversion target. Do not copy vendor profiles into the repo.
 
 Run the affected Windows build and focused behavior tests (`cargo fmt --all`, `cargo test --workspace`, `cargo build --workspace`, relevant smoke). Keep checks proportionate. No paid services or external publication without authorization.
 
