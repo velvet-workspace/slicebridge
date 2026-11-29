@@ -3397,7 +3397,8 @@ mod makerworld_badge_tests {
             Some("other size")
         );
         let paths = owned(&["a.3mf", "b.3mf"]);
-        let old_reply = json!({"ok":true,"data":{"a.3mf":{"kind":"makerworld","confidence":"high"}}});
+        let old_reply =
+            json!({"ok":true,"data":{"a.3mf":{"kind":"makerworld","confidence":"high"}}});
         assert_eq!(
             apply_origin_reply(
                 &mut origins,
