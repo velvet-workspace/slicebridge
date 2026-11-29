@@ -1,5 +1,5 @@
-//! File-backed profile selection and conversion; shared by all transports.
-use super::{decode, error, CommandError, Context};
+//! File-backed and fresh OEM selection conversion; shared by all transports.
+use super::{decode, error, qidi_commands, CommandError, Context};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,6 +21,25 @@ pub(super) struct PlanInput {
 pub(super) struct ConvertInput {
     source: PathBuf,
     bundle: PathBuf,
+    /// New .3mf file in an existing output directory; overwrite is forbidden.
+    destination: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QidiPlanInput {
+    /// Editable source 3MF, which will not be changed.
+    source: PathBuf,
+    /// Explicit installed QIDI selection, resolved afresh; no caller-supplied profiles.
+    selection: qidi_commands::QidiInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QidiConvertInput {
+    source: PathBuf,
+    /// Explicit installed QIDI selection, resolved afresh; no caller-supplied profiles.
+    selection: qidi_commands::QidiInput,
     /// New .3mf file in an existing output directory; overwrite is forbidden.
     destination: PathBuf,
 }
@@ -105,13 +124,26 @@ pub(super) fn plan(ctx: &Context, value: Value) -> Result<Value, CommandError> {
     let input: PlanInput = decode(value)?;
     let source = source(ctx, &input.source)?;
     let bundle = bundle(ctx, &input.bundle)?;
-    let validation = slicebridge_3mf_probe::validate_native_autonomous_input(&bundle, &source)
+    plan_bundle(&source, &bundle, "provided_bundle")
+}
+
+/// Same gates as `plan`, with the bundle assembled from installed OEM profiles
+/// resolved in this call instead of read from a previously written bundle file.
+pub(super) fn plan_qidi(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: QidiPlanInput = decode(value)?;
+    let source = source(ctx, &input.source)?;
+    let bundle = qidi_commands::assemble_selection(ctx, input.selection)?;
+    plan_bundle(&source, &bundle, "fresh_qidi_selection")
+}
+
+fn plan_bundle(source: &Path, bundle: &Value, profile_source: &str) -> Result<Value, CommandError> {
+    let validation = slicebridge_3mf_probe::validate_native_autonomous_input(bundle, source)
         .map_err(|e| error("planning_failed", e))?;
     Ok(json!({
         "validation": validation,
         "materials": bundle["profile"]["filament_profiles"],
         "nozzle": bundle["nozzle"],
-        "profile_source": "provided_bundle"
+        "profile_source": profile_source
     }))
 }
 
@@ -120,9 +152,23 @@ pub(super) fn convert(ctx: &Context, value: Value) -> Result<Value, CommandError
     let output = destination(ctx, &input.destination)?;
     let source = source(ctx, &input.source)?;
     let bundle = bundle(ctx, &input.bundle)?;
-    let receipt = slicebridge_3mf_probe::convert_native_autonomous(&bundle, &source, &output)
+    convert_bundle(&output, &source, &bundle)
+}
+
+/// Same gates and readback as `convert`, with the bundle assembled from installed
+/// OEM profiles resolved in this call. Nothing is written except the destination.
+pub(super) fn convert_qidi(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: QidiConvertInput = decode(value)?;
+    let output = destination(ctx, &input.destination)?;
+    let source = source(ctx, &input.source)?;
+    let bundle = qidi_commands::assemble_selection(ctx, input.selection)?;
+    convert_bundle(&output, &source, &bundle)
+}
+
+fn convert_bundle(output: &Path, source: &Path, bundle: &Value) -> Result<Value, CommandError> {
+    let receipt = slicebridge_3mf_probe::convert_native_autonomous(bundle, source, output)
         .map_err(|e| error("conversion_failed", e))?;
-    let readback = output_readback(&output)?;
+    let readback = output_readback(output)?;
     Ok(json!({
         "destination": output,
         "target": bundle["target"],
@@ -231,5 +277,125 @@ mod tests {
         fs::remove_file(&existing).unwrap();
         assert_eq!(result.unwrap_err().code, "destination_exists");
         assert_eq!(actual, b"do not change");
+    }
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf")
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn qidi_selection(nozzle: &str) -> Value {
+        json!({
+            "manifest": "missing-manifest.json",
+            "machine": "X-Plus 5 0.4 nozzle",
+            "process": "0.20mm Standard",
+            "filaments": ["Generic PLA"],
+            "nozzle": nozzle
+        })
+    }
+
+    #[test]
+    fn qidi_requests_reject_unknown_or_missing_fields_before_reading_files() {
+        let ctx = Context::local();
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-source.3mf");
+        // The file-backed bundle field must not leak into the fresh-selection contract.
+        let plan_with_bundle = json!({
+            "source": missing,
+            "selection": qidi_selection("0.4"),
+            "bundle": "bundle.json"
+        });
+        assert_eq!(
+            plan_qidi(&ctx, plan_with_bundle).unwrap_err().code,
+            "invalid_input"
+        );
+        let plan_without_selection = json!({"source": missing});
+        assert_eq!(
+            plan_qidi(&ctx, plan_without_selection).unwrap_err().code,
+            "invalid_input"
+        );
+        let convert_with_bundle = json!({
+            "source": missing,
+            "selection": qidi_selection("0.4"),
+            "destination": "out.3mf",
+            "bundle": "bundle.json"
+        });
+        assert_eq!(
+            convert_qidi(&ctx, convert_with_bundle).unwrap_err().code,
+            "invalid_input"
+        );
+    }
+
+    #[test]
+    fn qidi_selection_shape_is_checked_after_source_and_creates_no_output() {
+        let ctx = Context::local();
+        let err = plan_qidi(
+            &ctx,
+            json!({"source": fixture(), "selection": qidi_selection("0.5")}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("canonical nozzle"));
+
+        let dest = std::env::temp_dir().join(format!("next-qidi-shape-{}.3mf", std::process::id()));
+        let mut selection = qidi_selection("0.4");
+        selection["filaments"] = json!([]);
+        let err = convert_qidi(
+            &ctx,
+            json!({"source": fixture(), "selection": selection, "destination": dest}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn qidi_convert_reports_existing_destination_before_selection() {
+        let existing =
+            std::env::temp_dir().join(format!("next-qidi-existing-{}.3mf", std::process::id()));
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&existing)
+            .unwrap();
+        file.write_all(b"do not change").unwrap();
+        drop(file);
+        let result = convert_qidi(
+            &Context::local(),
+            json!({
+                "source": fixture(),
+                "selection": qidi_selection("0.5"),
+                "destination": existing
+            }),
+        );
+        let actual = fs::read(&existing).unwrap();
+        fs::remove_file(&existing).unwrap();
+        assert_eq!(result.unwrap_err().code, "destination_exists");
+        assert_eq!(actual, b"do not change");
+    }
+
+    #[test]
+    fn qidi_paths_deny_source_outside_read_root_before_selection() {
+        let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ctx = Context::confined(own, own).unwrap();
+        let plan = plan_qidi(
+            &ctx,
+            json!({"source": fixture(), "selection": qidi_selection("0.4")}),
+        );
+        assert_eq!(plan.unwrap_err().code, "outside_read_root");
+
+        let dest = own.join(format!("next-qidi-denied-{}.3mf", std::process::id()));
+        let convert = convert_qidi(
+            &ctx,
+            json!({
+                "source": fixture(),
+                "selection": qidi_selection("0.4"),
+                "destination": dest
+            }),
+        );
+        assert_eq!(convert.unwrap_err().code, "outside_read_root");
+        assert!(!dest.exists());
     }
 }

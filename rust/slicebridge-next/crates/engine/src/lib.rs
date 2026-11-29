@@ -13,6 +13,7 @@ pub mod job_state;
 mod output_plan;
 pub mod preferences;
 mod profile_compatibility;
+mod profile_defaults;
 mod profile_resolve;
 mod profiles;
 mod qidi_bundle;
@@ -279,6 +280,13 @@ static REGISTRY: &[ToolSpec] = &[
         run: profiles::catalog,
     },
     ToolSpec {
+        id: "profiles_defaults",
+        summary: "Resolve the OEM machine's explicitly declared process and ordered filament defaults; compatibility and conversion readiness not validated",
+        read_only: true,
+        schema: schema::<profile_defaults::DefaultsInput>,
+        run: profile_defaults::resolve_defaults,
+    },
+    ToolSpec {
         id: "profiles_resolve",
         summary: "Resolve an explicit OEM profile inheritance chain with per-key provenance; compatibility not evaluated",
         read_only: true,
@@ -333,6 +341,20 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: false,
         schema: schema::<conversion::ConvertInput>,
         run: conversion::convert,
+    },
+    ToolSpec {
+        id: "project_plan_qidi",
+        summary: "Validate a source with explicit freshly resolved installed QIDI profiles in memory; no writes",
+        read_only: true,
+        schema: schema::<conversion::QidiPlanInput>,
+        run: conversion::plan_qidi,
+    },
+    ToolSpec {
+        id: "project_convert_qidi",
+        summary: "Create a new editable 3MF directly from explicit installed QIDI profiles; no intermediate bundle, overwrite, slicing or printing",
+        read_only: false,
+        schema: schema::<conversion::QidiConvertInput>,
+        run: conversion::convert_qidi,
     },
     ToolSpec {
         id: "project_convert_batch",

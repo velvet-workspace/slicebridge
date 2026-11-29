@@ -21,7 +21,13 @@ pub(super) struct QidiInput {
 }
 
 pub(super) fn assemble(ctx: &Context, value: Value) -> Result<Value, CommandError> {
-    let input: QidiInput = decode(value)?;
+    assemble_selection(ctx, decode(value)?)
+}
+
+/// Resolve every named profile afresh and assemble the QIDI bundle. Shared by the
+/// registry command and the direct plan/convert path; the caller is never trusted
+/// with a resolved profile or receipt.
+pub(super) fn assemble_selection(ctx: &Context, input: QidiInput) -> Result<Value, CommandError> {
     if !["0.2", "0.4", "0.6", "0.8"].contains(&input.nozzle.as_str())
         || input.machine.trim().is_empty()
         || input.process.trim().is_empty()
@@ -51,4 +57,35 @@ pub(super) fn assemble(ctx: &Context, value: Value) -> Result<Value, CommandErro
         .collect::<Result<Vec<_>, _>>()?;
     qidi_bundle::assemble(&machine, &process, &filaments, &input.nozzle)
         .map_err(|e| error("bundle_assembly_failed", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selection(nozzle: &str, filaments: &[&str]) -> QidiInput {
+        QidiInput {
+            manifest: PathBuf::from("missing-manifest.json"),
+            machine: "X-Plus 5 0.4 nozzle".into(),
+            process: "0.20mm Standard".into(),
+            filaments: filaments.iter().map(|name| name.to_string()).collect(),
+            nozzle: nozzle.into(),
+        }
+    }
+
+    #[test]
+    fn non_canonical_selection_is_refused_before_reading_the_manifest() {
+        let ctx = Context::local();
+        for input in [
+            selection("0.5", &["Generic PLA"]),
+            selection("0.4", &[]),
+            selection("0.4", &["Generic PLA", "Generic PLA"]),
+            selection("0.4", &[" "]),
+        ] {
+            assert_eq!(
+                assemble_selection(&ctx, input).unwrap_err().code,
+                "invalid_input"
+            );
+        }
+    }
 }
