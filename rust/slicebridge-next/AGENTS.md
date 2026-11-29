@@ -2,6 +2,15 @@
 
 SliceCraft is the independent, Windows-first, native Rust experiment for converting editable 3MF projects between slicer/printer ecosystems. It is inspired by the engineering discipline of Craft Anything and the ArtCraft family; it is not an official member, fork, or port of that family. SliceBridge stable and its previous Rust Alpha remain untouched and serve only as functional references and sources of proven first-party libraries. Kaneo Software #46 and the owner govern scope; only DAY-08 works on SliceCraft.
 
+## Binding owner decision ? Orca Family First (2026-11-29)
+
+Decision ID: `OWNER_ORCA_FAMILY_SHARED_ENGINE_20261129_V1`. This supersedes earlier vendor-by-vendor implementation plans, including standalone Anycubic PR #201. Use one shared Orca-family conversion path for OrcaSlicer and its compatible derivatives (Anycubic Slicer Next, Snapmaker Orca, Flashforge/Flash Studio, Elegoo Orca, QIDIStudio). The old Prusa-based Anycubic Slicer is not assumed to be an Orca derivative.
+
+- Reuse the existing first-party SliceBridge Orca behavior, tests and proven Rust core (`engine/bridge/orca.go`, `native/presets/`, `../3mf-probe/`) as the behavioral reference, not as a new Go runtime dependency. Generalize installed OEM discovery, inheritance, profile validation, bundle assembly, planning and conversion behind one shared engine and command registry. The earlier Rust Flash Studio-only generic-Orca gate is an implementation gap, not a format-level reason to fork the engine.
+- Do not create separate full brand/model adapters, engines, or parallel vendor command families. Only introduce narrow, evidence-led vendor/model corrections when a reproduced real incompatibility and focused regression test justify them; preserve already-proven QIDI/Snapmaker/Flashforge/Elegoo behavior. Do not weaken validation, spoof target identity or invent physical tool counts, profile settings or material data.
+- First prove Anycubic Kobra 3 on the common path, then extend by real installed OEM profile and editable 3MF conversion/reopen acceptance across the family. Verify source unchanged, geometry, plates, colors, materials and target identity; CLI/MCP/GUI use the same engine. Archive readback is not native GUI import. Reuse useful PR #201 compatibility/provenance tests and source selectively; do not integrate that standalone adapter.
+- Redirect conflicting work at safe checkpoints, preserve useful artifacts, and keep unrelated GPUI, batch, settings and other independent work progressing. No new lane, release, stable/legacy changes, main merge, slicing/G-code/printing, or spending.
+
 ## Development doctrine
 
 - Rust-native desktop; GPUI is the initial UI choice, subject to actual Windows usability/build evidence. No WebView, Wails, or duplicate frontend business logic. Add wgpu only for a real graphics requirement.
