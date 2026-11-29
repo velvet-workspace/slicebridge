@@ -4,8 +4,12 @@ use schemars::{schema_for, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+mod batch;
 mod conversion;
+mod discovery;
+mod profile_resolve;
 mod profiles;
+mod source_details;
 
 #[derive(Debug, Serialize)]
 pub struct CommandError {
@@ -132,6 +136,20 @@ fn inspect(ctx: &Context, value: Value) -> Result<Value, CommandError> {
     }))
 }
 
+fn inspect_details(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: InspectInput = decode(value)?;
+    let path = ctx.read_file(&input.source)?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"))
+    {
+        return Err(error("invalid_input", "Expected a .3mf file"));
+    }
+    let details =
+        source_details::inspect_source(&path).map_err(|e| error("inspection_failed", e))?;
+    serde_json::to_value(details).map_err(|e| error("serialization_failed", e.to_string()))
+}
+
 fn list(_: &Context, value: Value) -> Result<Value, CommandError> {
     let _: Empty = decode(value)?;
     Ok(json!(tools()))
@@ -153,11 +171,32 @@ static REGISTRY: &[ToolSpec] = &[
         run: inspect,
     },
     ToolSpec {
+        id: "project_source_details",
+        summary: "Inspect normalized source plate, material and nozzle metadata; no target compatibility or measured usage implied",
+        read_only: true,
+        schema: schema::<InspectInput>,
+        run: inspect_details,
+    },
+    ToolSpec {
+        id: "slicers_discover",
+        summary: "Discover installed OEM manifest roots without launching slicers; conversion and executable readiness not validated",
+        read_only: true,
+        schema: schema::<discovery::DiscoveryInput>,
+        run: discovery::discover,
+    },
+    ToolSpec {
         id: "profiles_catalog",
         summary: "Read a vendor OEM manifest and list declared profiles; compatibility is not validated",
         read_only: true,
         schema: schema::<profiles::CatalogInput>,
         run: profiles::catalog,
+    },
+    ToolSpec {
+        id: "profiles_resolve",
+        summary: "Resolve an explicit OEM profile inheritance chain with per-key provenance; compatibility not evaluated",
+        read_only: true,
+        schema: schema::<profile_resolve::ResolveInput>,
+        run: profile_resolve::resolve,
     },
     ToolSpec {
         id: "project_plan",
@@ -172,6 +211,13 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: false,
         schema: schema::<conversion::ConvertInput>,
         run: conversion::convert,
+    },
+    ToolSpec {
+        id: "project_convert_batch",
+        summary: "Convert 1 to 200 editable 3MF projects with ordered per-file receipts; no overwrite, slicing or printing",
+        read_only: false,
+        schema: schema::<batch::BatchInput>,
+        run: batch::convert_batch,
     },
 ];
 
