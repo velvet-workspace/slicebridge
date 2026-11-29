@@ -639,6 +639,73 @@ mod single_conversion_tests {
     }
 }
 
+// Stable runBatch distinguishes partial success from total failure and gives
+// batch-level errors precedence over per-target counts.
+fn batch_terminal_activity(locale: Locale, batch: &Value) -> Option<(&'static str, String)> {
+    match batch["phase"].as_str()? {
+        "completed" | "failed" => {}
+        _ => return None,
+    }
+    if let Some(error) = batch["error"].as_str().filter(|s| !s.is_empty()) {
+        return Some(("convertError", error.to_owned()));
+    }
+    if batch["phase"] != "completed" || batch["completed"].as_u64()? == 0 {
+        return None;
+    }
+    let successes = batch["successes"].as_u64()?;
+    let failures = batch["failures"].as_u64()?;
+    if successes == 0 {
+        return Some(("failed", label(locale, "failedHint")));
+    }
+    let key = if failures == 0 {
+        "finished"
+    } else {
+        "partialFinished"
+    };
+    let detail = label(locale, "finishedHint")
+        .replace("{success}", &successes.to_string())
+        .replace("{failed}", &failures.to_string());
+    Some((key, detail))
+}
+
+#[cfg(test)]
+mod batch_terminal_activity_tests {
+    use super::{batch_terminal_activity, label, Locale};
+    use serde_json::json;
+
+    #[test]
+    fn terminal_activity_matches_stable_bilingual_outcomes() {
+        for locale in [Locale::En, Locale::He] {
+            for (successes, failures, key) in [
+                (3, 0, "finished"),
+                (2, 1, "partialFinished"),
+                (0, 3, "failed"),
+            ] {
+                let batch = json!({"phase":"completed","completed":1,
+                    "successes":successes,"failures":failures});
+                let (actual, detail) = batch_terminal_activity(locale, &batch).unwrap();
+                assert_eq!(actual, key);
+                let expected = if successes == 0 {
+                    label(locale, "failedHint")
+                } else {
+                    label(locale, "finishedHint")
+                        .replace("{success}", &successes.to_string())
+                        .replace("{failed}", &failures.to_string())
+                };
+                assert_eq!(detail, expected);
+            }
+            let error = json!({"phase":"failed","completed":1,"successes":2,
+                "failures":1,"error":"source changed"});
+            assert_eq!(
+                batch_terminal_activity(locale, &error),
+                Some(("convertError", "source changed".to_owned()))
+            );
+            assert!(batch_terminal_activity(locale, &json!({"phase":"running"})).is_none());
+            assert!(batch_terminal_activity(locale, &json!({"phase":"cancelled"})).is_none());
+        }
+    }
+}
+
 pub(super) fn render_window(
     view: &mut SliceBridgeWindow,
     _window: &mut Window,
@@ -1413,14 +1480,13 @@ pub(super) fn render_window(
         .child(left_column)
         .child(result_panel);
 
+    let terminal_activity = batch_terminal_activity(locale, &batch);
     let activity_text = if running {
         label(locale, "converting")
     } else if let Some((key, _)) = single_status {
         label(locale, key)
-    } else if batch_total > 0 && batch_phase == "completed" && batch_failures > 0 {
-        label(locale, "summaryFailure")
-    } else if batch_total > 0 && batch_phase == "completed" {
-        label(locale, "finished")
+    } else if let Some((key, _)) = &terminal_activity {
+        label(locale, key)
     } else if file_count > 0
         && ready_rows
             .iter()
@@ -1445,6 +1511,12 @@ pub(super) fn render_window(
         }
     } else if running {
         converting_detail_text(locale, &batch)
+    } else if let Some((_, detail)) =
+        terminal_activity.filter(|_| view.last_message.starts_with("batch.start: "))
+    {
+        // Replace only the obsolete start acknowledgement, not later errors
+        // or an explicit reset of the activity line.
+        detail
     } else {
         activity_detail_text(locale, &view.last_message, file_count, selected_printers)
     };
