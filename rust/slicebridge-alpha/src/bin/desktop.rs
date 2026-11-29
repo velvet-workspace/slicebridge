@@ -1924,6 +1924,11 @@ impl SliceBridgeWindow {
 
     fn queue_add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let snap = self.commands.snapshot();
+        // Stable app.js ignores drops while converting. Also guard delayed
+        // picker completions before traversing folders or changing feedback.
+        if snapshot_running(&snap) {
+            return;
+        }
         let selected = paths.clone();
         let mut existing: Vec<PathBuf> =
             queue_display_paths(&snap, self.suppressed_source.as_deref())
