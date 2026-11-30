@@ -28,6 +28,7 @@ pub struct BatchPreview {
     bundle: PathBuf,
     intake: Value,
     output_plan: Option<Value>,
+    preflight: Option<Value>,
     planned: Vec<PlannedRow>,
 }
 
@@ -37,6 +38,9 @@ impl BatchPreview {
     }
     pub fn output_plan(&self) -> Option<&Value> {
         self.output_plan.as_ref()
+    }
+    pub fn preflight(&self) -> Option<&Value> {
+        self.preflight.as_ref()
     }
     pub fn planned(&self) -> &[PlannedRow] {
         &self.planned
@@ -60,6 +64,7 @@ impl BatchPreview {
             planned: Arc::new(self.planned),
             intake: Arc::new(self.intake),
             output_plan: Arc::new(self.output_plan),
+            preflight: Arc::new(self.preflight),
         };
         let worker = BatchWorker {
             context: self.context,
@@ -80,29 +85,14 @@ pub fn preview(
     output_dir: PathBuf,
     target_slug: String,
 ) -> Result<BatchPreview, CommandError> {
-    let intake = call(&context, "project_intake", json!({"selections":selections}))?;
-    let receipts = intake["items"]
-        .as_array()
-        .ok_or_else(|| invalid("Missing intake receipts"))?;
-    let sources = receipts
-        .iter()
-        .filter(|item| item["status"] == "accepted")
-        .map(|item| {
-            item["canonical_path"]
-                .as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| invalid("Accepted source has no canonical path"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if intake["accepted_count"].as_u64() != Some(sources.len() as u64) {
-        return Err(invalid("Intake count disagrees with receipts"));
-    }
+    let (intake, sources) = accepted_sources(&context, selections)?;
     if sources.is_empty() {
         return Ok(BatchPreview {
             context,
             bundle,
             intake,
             output_plan: None,
+            preflight: None,
             planned: Vec::new(),
         });
     }
@@ -150,6 +140,88 @@ pub fn preview(
         bundle,
         intake,
         output_plan: Some(plan),
+        preflight: None,
+        planned,
+    })
+}
+
+fn accepted_sources(
+    context: &Context,
+    selections: Vec<PathBuf>,
+) -> Result<(Value, Vec<PathBuf>), CommandError> {
+    let intake = call(context, "project_intake", json!({"selections":selections}))?;
+    let receipts = intake["items"]
+        .as_array()
+        .ok_or_else(|| invalid("Missing intake receipts"))?;
+    let sources = receipts
+        .iter()
+        .filter(|item| item["status"] == "accepted")
+        .map(|item| {
+            item["canonical_path"]
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid("Accepted source has no canonical path"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if intake["accepted_count"].as_u64() != Some(sources.len() as u64) {
+        return Err(invalid("Intake count disagrees with receipts"));
+    }
+    Ok((intake, sources))
+}
+
+/// Conversion-ready preview: reuse the shared engine preflight exactly once.
+/// Retain rejected rows separately from the immutable worker subset.
+pub fn preview_ready(
+    context: Context,
+    selections: Vec<PathBuf>,
+    bundle: PathBuf,
+    output_dir: PathBuf,
+    target_slug: String,
+) -> Result<BatchPreview, CommandError> {
+    use slicebridge_next_engine::batch_preview::{
+        self, BatchPreviewInput, ItemOutcome, PreviewProfile,
+    };
+    let (intake, sources) = accepted_sources(&context, selections)?;
+    if sources.is_empty() {
+        return Ok(BatchPreview {
+            context,
+            bundle,
+            intake,
+            output_plan: None,
+            preflight: None,
+            planned: Vec::new(),
+        });
+    }
+    let report = batch_preview::preview(
+        &context,
+        BatchPreviewInput {
+            sources,
+            output_dir,
+            target_slug,
+            profile: PreviewProfile::ProvidedBundle {
+                bundle: bundle.clone(),
+            },
+        },
+    )?;
+    let planned = report
+        .items
+        .iter()
+        .filter_map(|item| match &item.outcome {
+            ItemOutcome::Ready { destination, .. } => Some(PlannedRow {
+                plan_index: item.index,
+                source: item.source.clone(),
+                destination: destination.clone(),
+            }),
+            ItemOutcome::Rejected { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    let preflight = serde_json::to_value(report).map_err(|err| invalid(err.to_string()))?;
+    Ok(BatchPreview {
+        context,
+        bundle,
+        intake,
+        output_plan: None,
+        preflight: Some(preflight),
         planned,
     })
 }
@@ -177,6 +249,7 @@ pub struct BatchTicket {
     planned: Arc<Vec<PlannedRow>>,
     intake: Arc<Value>,
     output_plan: Arc<Option<Value>>,
+    preflight: Arc<Option<Value>>,
 }
 
 impl BatchTicket {
@@ -186,6 +259,9 @@ impl BatchTicket {
     }
     pub fn output_plan(&self) -> Option<&Value> {
         self.output_plan.as_ref().as_ref()
+    }
+    pub fn preflight(&self) -> Option<&Value> {
+        self.preflight.as_ref().as_ref()
     }
     pub fn request_cancel(&self) -> Result<(), CommandError> {
         self.control.request_cancel()
