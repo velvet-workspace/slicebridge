@@ -76,7 +76,19 @@ pub(super) fn discover(ctx: &Context, value: Value) -> Result<Value, CommandErro
         for child in children {
             let child = child.map_err(|e| error("discovery_read", e.to_string()))?;
             if let Some(dir) = directory_within(&child.path(), &root) {
-                candidates.insert(dir);
+                candidates.insert(dir.clone());
+                // Installed applications may sit below a publisher directory.
+                // Inspect at most one additional level, never recurse through
+                // an existing application's resource tree or leave the root.
+                if directory_within(&dir.join("resources").join("profiles"), &dir).is_none() {
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            if let Some(nested) = directory_within(&entry.path(), &dir) {
+                                candidates.insert(nested);
+                            }
+                        }
+                    }
+                }
             }
         }
         for install in candidates {
@@ -140,6 +152,40 @@ pub(super) fn discover(ctx: &Context, value: Value) -> Result<Value, CommandErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_nested_publisher_installations_without_recursive_scan() {
+        let base = std::env::temp_dir().join(format!(
+            "slicecraft-nested-discovery-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&base).unwrap();
+        let manifest = r#"{"name":"Vendor","version":"1","machine_model_list":[],"machine_list":[],"process_list":[],"filament_list":[]}"#;
+        for path in [
+            "Direct App",
+            "Publisher/Nested App",
+            "Publisher/Other/Too Deep",
+        ] {
+            let profiles = base.join(path).join("resources").join("profiles");
+            fs::create_dir_all(&profiles).unwrap();
+            fs::write(profiles.join("Vendor.json"), manifest).unwrap();
+        }
+        let ctx = Context::confined(&base, &base).unwrap();
+        let result = discover(&ctx, json!({})).unwrap();
+        let installations = result["installations"].as_array().unwrap();
+        assert_eq!(installations.len(), 2);
+        let nested = base
+            .join("Publisher")
+            .join("Nested App")
+            .canonicalize()
+            .unwrap();
+        assert!(installations
+            .iter()
+            .any(|item| item["installation_root"] == json!(nested)));
+        let explicit = discover(&ctx, json!({"roots":[base, nested]})).unwrap();
+        assert_eq!(explicit["installations"].as_array().unwrap().len(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn finds_only_valid_manifests_in_installation_layout_and_respects_root() {
