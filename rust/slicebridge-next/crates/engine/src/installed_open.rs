@@ -164,4 +164,40 @@ mod tests {
         let error = launch_from_local_selection(&Context::local(), &missing, &missing).unwrap_err();
         assert_eq!(error.code, "interactive_session_required");
     }
+
+    // Explicit manual acceptance on an idle Windows QA desktop. This is not
+    // a product tool, and ordinary cargo test/CI must never start a slicer.
+    // Supply an actual converted project and a separately copied, disposable
+    // duplicate; use the installed OEM catalog that produced the output.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual local desktop acceptance; starts an installed slicer"]
+    fn local_disposable_project_launch_receipt() {
+        assert_eq!(
+            std::env::var("SLICECRAFT_QA_CONFIRM").as_deref(),
+            Ok("idle-local-desktop-and-no-running-slicer"),
+            "confirm idle QA desktop and no existing target slicer before running"
+        );
+        fn input(name: &str) -> PathBuf {
+            PathBuf::from(std::env::var_os(name).expect(name))
+                .canonicalize()
+                .expect("existing QA file")
+        }
+        let manifest = input("SLICECRAFT_QA_MANIFEST");
+        let original = input("SLICECRAFT_QA_ORIGINAL");
+        let copy = input("SLICECRAFT_QA_COPY");
+        assert_ne!(original, copy, "never open the retained original");
+        let before = std::fs::read(&original).expect("read retained original");
+        assert_eq!(std::fs::read(&copy).expect("read disposable copy"), before);
+        let receipt = launch_from_local_selection(&Context::local(), &manifest, &copy)
+            .expect("installed slicer process start");
+        assert_eq!(receipt.project, copy);
+        assert_ne!(receipt.process_id, 0);
+        assert!(!receipt.import_verified, "spawn does not prove editable import");
+        assert_eq!(std::fs::read(&original).expect("reread original"), before);
+        assert_eq!(std::fs::read(&copy).expect("reread copy"), before);
+        println!("NATIVE_OPEN_RECEIPT={}", serde_json::to_string(&receipt).unwrap());
+        // Do not close or drive the application. A separate visible readback
+        // must confirm project import/editability; this receipt is spawn only.
+    }
 }
