@@ -1,7 +1,7 @@
 //! Ordered batch orchestration over the same command engine as single-file conversion.
 //! Cooperative cancellation is observed between files, never inside a write.
 use super::{
-    call,
+    call, conversion,
     job_state::{Job, JobStatus, TransitionError},
     CommandError, Context,
 };
@@ -23,12 +23,34 @@ pub(super) struct BatchInput {
     items: Vec<BatchItem>,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct BatchItem {
-    source: PathBuf,
-    bundle: PathBuf,
+/// Reuse the two existing single-file conversion input contracts. Exactly one
+/// must match; both reject unknown fields, including a mixed bundle/selection.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum BatchItem {
+    ProvidedBundle(conversion::ConvertInput),
+    InstalledSelection(conversion::QidiConvertInput),
+}
+
+impl BatchItem {
+    fn command(self) -> &'static str {
+        match self {
+            Self::ProvidedBundle(input) => {
+                drop(input);
+                "project_convert"
+            }
+            Self::InstalledSelection(input) => {
+                drop(input);
+                "project_convert_qidi"
+            }
+        }
+    }
+}
+
+struct PreparedItem {
     destination: PathBuf,
+    command: &'static str,
+    args: Value,
 }
 
 #[derive(Serialize)]
@@ -193,9 +215,9 @@ fn destination_key(path: &Path) -> Result<String, CommandError> {
     Ok(absolute.to_string_lossy().to_lowercase())
 }
 
-fn prepare(value: Value) -> Result<(BatchInput, Vec<Value>), CommandError> {
-    let input: BatchInput =
-        serde_json::from_value(value).map_err(|e| failure("invalid_input", e.to_string()))?;
+fn prepare(value: Value) -> Result<Vec<PreparedItem>, CommandError> {
+    let input = BatchInput::deserialize(&value)
+        .map_err(|e| failure("invalid_input", e.to_string()))?;
     if input.items.is_empty() || input.items.len() > MAX_ITEMS {
         return Err(failure(
             "invalid_batch_size",
@@ -203,19 +225,29 @@ fn prepare(value: Value) -> Result<(BatchInput, Vec<Value>), CommandError> {
         ));
     }
     let mut destinations = BTreeMap::new();
-    let mut arguments = Vec::with_capacity(input.items.len());
-    for (index, item) in input.items.iter().enumerate() {
-        let key = destination_key(&item.destination)?;
+    let raw_items = value["items"]
+        .as_array()
+        .ok_or_else(|| failure("invalid_input", "Expected batch items"))?;
+    let mut prepared = Vec::with_capacity(input.items.len());
+    for (index, (item, args)) in input.items.into_iter().zip(raw_items).enumerate() {
+        // Typed decoding above uses the exact single-file contracts. Retain
+        // their original arguments rather than duplicating profile serialization.
+        let destination: PathBuf = serde_json::from_value(args["destination"].clone())
+            .map_err(|e| failure("invalid_input", e.to_string()))?;
+        let key = destination_key(&destination)?;
         if let Some(previous) = destinations.insert(key, index) {
             return Err(failure(
                 "duplicate_destination",
                 format!("Items {previous} and {index} have the same destination"),
             ));
         }
-        arguments
-            .push(serde_json::to_value(item).map_err(|e| failure("invalid_input", e.to_string()))?);
+        prepared.push(PreparedItem {
+            destination,
+            command: item.command(),
+            args: args.clone(),
+        });
     }
-    Ok((input, arguments))
+    Ok(prepared)
 }
 
 /// Shared execution path. The registry uses it synchronously with a private
@@ -255,22 +287,22 @@ fn run(
     observe: &mut impl FnMut(usize),
 ) -> Result<Value, CommandError> {
     // Validate batch-wide conflicts before any mutation.
-    let (input, arguments) = prepare(value)?;
-    let total = input.items.len();
+    let prepared = prepare(value)?;
+    let total = prepared.len();
     control.progress(0, total)?;
     observe(0);
     let mut succeeded = 0;
     let mut failed = 0;
     let mut cancelled = 0;
     let mut items = Vec::with_capacity(total);
-    for (index, (item, args)) in input.items.into_iter().zip(arguments).enumerate() {
+    for (index, item) in prepared.into_iter().enumerate() {
         let outcome = if control.cancellation_requested()? {
             cancelled += 1;
             Outcome::NotStarted
         } else {
             // Reuse the real engine for every file, including root, no-overwrite,
             // and output readback. A completed file is never rolled back.
-            let outcome = match call(ctx, "project_convert", args) {
+            let outcome = match call(ctx, item.command, item.args) {
                 Ok(result) => {
                     succeeded += 1;
                     Outcome::Succeeded { result }
@@ -492,6 +524,87 @@ mod tests {
             "job_transition"
         );
         assert_eq!(status(&control), "succeeded");
+    }
+
+    fn installed_item(dir: &Scratch, dest: &str, selection: Value) -> Value {
+        json!({"source":dir.0.join("source.3mf"),"selection":selection,
+               "destination":dir.0.join(dest)})
+    }
+
+    fn example_selection(dir: &Scratch) -> Value {
+        json!({"manifest":dir.0.join("manifest.json"),"machine":"example machine",
+               "process":"example process","filaments":["example PLA"],"nozzle":"0.4"})
+    }
+
+    #[test]
+    fn batch_installed_selection_routes_and_rejects_mixed_inputs() {
+        let dir = Scratch::new();
+        let bundle = dir.item("bundle.3mf");
+        let installed = installed_item(&dir, "installed.3mf", example_selection(&dir));
+        let prepared = prepare(json!({"items":[bundle.clone(), installed.clone()]})).unwrap();
+        assert_eq!(prepared[0].command, "project_convert");
+        assert_eq!(prepared[0].args, bundle);
+        assert_eq!(prepared[1].command, "project_convert_qidi");
+        assert_eq!(prepared[1].args, installed);
+
+        let mut mixed = installed.clone();
+        mixed["bundle"] = json!(dir.0.join("bundle.json"));
+        let err = convert_batch_controlled(
+            &Context::local(), json!({"items":[bundle.clone(),mixed]}), &BatchControl::new()
+        ).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        let mut unknown = installed;
+        unknown["selection"]["extra"] = json!(true);
+        let err = convert_batch_controlled(
+            &Context::local(), json!({"items":[unknown]}), &BatchControl::new()
+        ).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        let duplicate = installed_item(&dir, "BUNDLE.3MF", example_selection(&dir));
+        let err = convert_batch_controlled(
+            &Context::local(), json!({"items":[bundle,duplicate]}), &BatchControl::new()
+        ).unwrap_err();
+        assert_eq!(err.code, "duplicate_destination");
+        assert!(dir.empty());
+    }
+
+    #[test]
+    #[ignore = "requires an explicit actual installed OEM selection JSON file"]
+    fn actual_installed_selection_batch_converts_without_intermediate_bundle() {
+        let selection_file = PathBuf::from(
+            std::env::var_os("SLICECRAFT_TEST_INSTALLED_SELECTION")
+                .expect("explicit installed OEM selection JSON"),
+        );
+        let selection_bytes = fs::read(&selection_file).unwrap();
+        let selection: Value = serde_json::from_slice(&selection_bytes).unwrap();
+        let manifest = PathBuf::from(selection["manifest"].as_str().unwrap());
+        let manifest_bytes = fs::read(&manifest).unwrap();
+        let dir = Scratch::new();
+        let source = dir.0.join("source.3mf");
+        let dest = dir.0.join("installed.3mf");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../tests/fixtures/bambu-one-color.3mf");
+        fs::copy(fixture, &source).unwrap();
+        let before = fs::read(&source).unwrap();
+        let ctx = Context::local();
+        let control = BatchControl::new();
+        let result = convert_batch_controlled(&ctx, json!({
+            "items":[installed_item(&dir,"installed.3mf",selection)]
+        }), &control).unwrap();
+        assert_eq!(result["succeeded"], 1, "{result}");
+        assert_eq!(result["failed"], 0);
+        assert_eq!(result["items"][0]["status"], "succeeded");
+        assert_eq!(control.snapshot().unwrap()["job"]["state"]["receipt"], result);
+        let src = call(&ctx,"project_inspect",json!({"source":source})).unwrap();
+        let out = call(&ctx,"project_inspect",json!({"source":dest})).unwrap();
+        for key in ["vertices","triangles","objects","instances"] {
+            assert_eq!(src[key],out[key]);
+        }
+        assert_eq!(out["slice_caches"], 0);
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(&selection_file).unwrap(), selection_bytes);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+        eprintln!("ACTUAL_INSTALLED_SELECTION_BATCH_VERIFIED");
     }
 
     #[test]
