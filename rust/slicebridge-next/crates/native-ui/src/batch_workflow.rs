@@ -25,11 +25,29 @@ pub struct PlannedRow {
 /// receipts; starting the planned subset is an explicit UI action.
 pub struct BatchPreview {
     context: Context,
-    bundle: PathBuf,
+    route: BatchRoute,
     intake: Value,
     output_plan: Option<Value>,
     preflight: Option<Value>,
     planned: Vec<PlannedRow>,
+}
+
+enum BatchRoute {
+    Bundle(PathBuf),
+    InstalledSelection(Value),
+}
+
+impl BatchRoute {
+    fn item(&self, row: &PlannedRow) -> Value {
+        match self {
+            Self::Bundle(bundle) => json!({
+                "source": row.source, "bundle": bundle, "destination": row.destination
+            }),
+            Self::InstalledSelection(selection) => json!({
+                "source": row.source, "selection": selection, "destination": row.destination
+            }),
+        }
+    }
 }
 
 impl BatchPreview {
@@ -47,7 +65,7 @@ impl BatchPreview {
     }
 
     /// No file reservation. The engine still validates the current destination,
-    /// source and bundle when each conversion begins.
+    /// source and selected OEM profile when each conversion begins.
     pub fn into_planned_worker(self) -> Result<(BatchTicket, BatchWorker), CommandError> {
         if self.planned.is_empty() {
             return Err(CommandError {
@@ -55,9 +73,9 @@ impl BatchPreview {
                 message: "No planned items to submit".into(),
             });
         }
-        let args = json!({"items":self.planned.iter().map(|row| {
-            json!({"source":row.source,"bundle":self.bundle,"destination":row.destination})
-        }).collect::<Vec<_>>()});
+        let args = json!({
+            "items": self.planned.iter().map(|row| self.route.item(row)).collect::<Vec<_>>()
+        });
         let control = Arc::new(BatchControl::new());
         let ticket = BatchTicket {
             control: control.clone(),
@@ -86,10 +104,11 @@ pub fn preview(
     target_slug: String,
 ) -> Result<BatchPreview, CommandError> {
     let (intake, sources) = accepted_sources(&context, selections)?;
+    let route = BatchRoute::Bundle(bundle);
     if sources.is_empty() {
         return Ok(BatchPreview {
             context,
-            bundle,
+            route,
             intake,
             output_plan: None,
             preflight: None,
@@ -137,7 +156,7 @@ pub fn preview(
     }
     Ok(BatchPreview {
         context,
-        bundle,
+        route,
         intake,
         output_plan: Some(plan),
         preflight: None,
@@ -178,14 +197,50 @@ pub fn preview_ready(
     output_dir: PathBuf,
     target_slug: String,
 ) -> Result<BatchPreview, CommandError> {
+    use slicebridge_next_engine::batch_preview::PreviewProfile;
+    preview_ready_with_profile(
+        context, selections, output_dir, target_slug,
+        PreviewProfile::ProvidedBundle { bundle },
+    )
+}
+
+/// Preflight and execute the same exact installed OEM selection. No bundle
+/// file is created; the existing shared engine resolves it again at execution.
+pub fn preview_ready_installed(
+    context: Context,
+    selections: Vec<PathBuf>,
+    selection: slicebridge_next_engine::batch_preview::InstalledSelection,
+    output_dir: PathBuf,
+    target_slug: String,
+) -> Result<BatchPreview, CommandError> {
+    use slicebridge_next_engine::batch_preview::PreviewProfile;
+    preview_ready_with_profile(
+        context, selections, output_dir, target_slug,
+        PreviewProfile::InstalledSelection { selection },
+    )
+}
+
+fn preview_ready_with_profile(
+    context: Context,
+    selections: Vec<PathBuf>,
+    output_dir: PathBuf,
+    target_slug: String,
+    profile: slicebridge_next_engine::batch_preview::PreviewProfile,
+) -> Result<BatchPreview, CommandError> {
     use slicebridge_next_engine::batch_preview::{
         self, BatchPreviewInput, ItemOutcome, PreviewProfile,
+    };
+    let route = match &profile {
+        PreviewProfile::ProvidedBundle { bundle } => BatchRoute::Bundle(bundle.clone()),
+        PreviewProfile::InstalledSelection { selection } => BatchRoute::InstalledSelection(
+            serde_json::to_value(selection).map_err(|err| invalid(err.to_string()))?,
+        ),
     };
     let (intake, sources) = accepted_sources(&context, selections)?;
     if sources.is_empty() {
         return Ok(BatchPreview {
             context,
-            bundle,
+            route,
             intake,
             output_plan: None,
             preflight: None,
@@ -198,9 +253,7 @@ pub fn preview_ready(
             sources,
             output_dir,
             target_slug,
-            profile: PreviewProfile::ProvidedBundle {
-                bundle: bundle.clone(),
-            },
+            profile,
         },
     )?;
     let planned = report
@@ -218,7 +271,7 @@ pub fn preview_ready(
     let preflight = serde_json::to_value(report).map_err(|err| invalid(err.to_string()))?;
     Ok(BatchPreview {
         context,
-        bundle,
+        route,
         intake,
         output_plan: None,
         preflight: Some(preflight),
