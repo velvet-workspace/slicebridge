@@ -103,14 +103,21 @@ fn handle_request(ctx: &Context, request: Value) -> Option<Value> {
     Some(reply)
 }
 
-fn serve(ctx: &Context) -> io::Result<()> {
-    let input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    for line in input.lines() {
-        let line = line?;
-        let reply = match serde_json::from_str(&line) {
-            Ok(request) => handle_request(ctx, request),
-            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+fn serve_stream(ctx: &Context, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut frame = Vec::new();
+    loop {
+        frame.clear();
+        if input.read_until(b'\n', &mut frame)? == 0 {
+            break;
+        }
+        // A malformed UTF-8 or JSON frame is a protocol parse error, not a
+        // transport failure. Keep the session alive at the next line boundary.
+        let reply = match std::str::from_utf8(&frame)
+            .ok()
+            .and_then(|line| serde_json::from_str(line).ok())
+        {
+            Some(request) => handle_request(ctx, request),
+            None => Some(rpc_error(Value::Null, -32700, "Parse error")),
         };
         if let Some(reply) = reply {
             writeln!(output, "{reply}")?;
@@ -118,6 +125,37 @@ fn serve(ctx: &Context) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn serve(ctx: &Context) -> io::Result<()> {
+    serve_stream(ctx, io::stdin().lock(), io::stdout().lock())
+}
+
+#[cfg(test)]
+mod mcp_stream_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_frames_do_not_disconnect_or_dispatch() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"\xff\"}\n");
+        input.extend_from_slice(b"{broken\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":\"next\",\"method\":\"tools/list\"}");
+        let mut output = Vec::new();
+        serve_stream(&Context::local(), input.as_slice(), &mut output).unwrap();
+        let replies: Vec<Value> = output
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4);
+        assert_eq!(replies[0], respond(json!(1), json!({})));
+        assert_eq!(replies[1], rpc_error(Value::Null, -32700, "Parse error"));
+        assert_eq!(replies[2], rpc_error(Value::Null, -32700, "Parse error"));
+        assert_eq!(replies[3], respond(json!("next"), json!({"tools": tools()})));
+    }
 }
 
 // A dash selects stdin rather than a command-line JSON argument. This lets
