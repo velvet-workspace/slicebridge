@@ -64,6 +64,17 @@ impl BatchPreview {
         &self.planned
     }
 
+    /// Submit only explicitly selected ready rows, keyed by their original
+    /// plan indices. Preview order is retained even if selection order differs.
+    /// Unselected rows never enter the worker; original preview receipts remain.
+    pub fn into_selected_worker(
+        mut self,
+        plan_indices: &[usize],
+    ) -> Result<(BatchTicket, BatchWorker), CommandError> {
+        self.planned = selected_planned_rows(&self.planned, plan_indices)?;
+        self.into_planned_worker()
+    }
+
     /// No file reservation. The engine still validates the current destination,
     /// source and selected OEM profile when each conversion begins.
     pub fn into_planned_worker(self) -> Result<(BatchTicket, BatchWorker), CommandError> {
@@ -91,6 +102,36 @@ impl BatchPreview {
         };
         Ok((ticket, worker))
     }
+}
+
+/// Selection is a UI projection of existing engine-ready rows, not another
+/// conversion policy. Reject invalid selections before creating a job handle.
+fn selected_planned_rows(
+    planned: &[PlannedRow],
+    plan_indices: &[usize],
+) -> Result<Vec<PlannedRow>, CommandError> {
+    use std::collections::BTreeSet;
+
+    if plan_indices.is_empty() {
+        return Err(CommandError {
+            code: "no_planned_conversions",
+            message: "No planned items to submit".into(),
+        });
+    }
+    let mut selected = BTreeSet::new();
+    for &index in plan_indices {
+        if !selected.insert(index) || !planned.iter().any(|row| row.plan_index == index) {
+            return Err(CommandError {
+                code: "invalid_batch_selection",
+                message: format!("Duplicate or unavailable plan index: {index}"),
+            });
+        }
+    }
+    Ok(planned
+        .iter()
+        .filter(|row| selected.contains(&row.plan_index))
+        .cloned()
+        .collect())
 }
 
 /// Uses the same registered intake and naming operations as CLI and MCP.
@@ -537,6 +578,28 @@ mod projection_tests {
                 destination: format!("out{i}.3mf").into(),
             })
             .collect()
+    }
+    #[test]
+    fn explicit_selection_preserves_plan_order_and_rejects_nonready_rows() {
+        let rows = [2, 5, 8].map(|i| PlannedRow {
+            plan_index: i,
+            source: format!("source{i}.3mf").into(),
+            destination: format!("out{i}.3mf").into(),
+        });
+        let selected = selected_planned_rows(&rows, &[8, 2]).unwrap();
+        assert_eq!(selected, vec![rows[0].clone(), rows[2].clone()]);
+        assert_eq!(
+            selected_planned_rows(&rows, &[2, 2]).unwrap_err().code,
+            "invalid_batch_selection"
+        );
+        assert_eq!(
+            selected_planned_rows(&rows, &[2, 3]).unwrap_err().code,
+            "invalid_batch_selection"
+        );
+        assert_eq!(
+            selected_planned_rows(&rows, &[]).unwrap_err().code,
+            "no_planned_conversions"
+        );
     }
     fn success() -> Value {
         json!({"index":0,"destination":"out0.3mf","status":"succeeded","result":{"receipt":{"converted":true}}})
