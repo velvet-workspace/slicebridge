@@ -215,6 +215,20 @@ fn execute_call(name: &str, input: serde_json::Result<Value>) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command] if command == "--version" => {
+            println!(
+                "{}",
+                json!({
+                    "product": "SliceCraft",
+                    "package": env!("CARGO_PKG_NAME"),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mcp_protocol_version": PROTOCOL_VERSION,
+                    "target_os": std::env::consts::OS,
+                    "target_arch": std::env::consts::ARCH
+                })
+            );
+            ExitCode::SUCCESS
+        }
         [command] if command == "commands" => {
             println!("{}", json!(tools()));
             ExitCode::SUCCESS
@@ -261,7 +275,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("Usage: slicebridge-next-cli commands | help <id> | call <id> <json|-> | call <id> --input-file <path> | mcp --automation-read-root <dir> --automation-write-root <dir>");
+            eprintln!("Usage: slicebridge-next-cli --version | commands | help <id> | call <id> <json|-> | call <id> --input-file <path> | mcp --automation-read-root <dir> --automation-write-root <dir>");
             ExitCode::FAILURE
         }
     }
