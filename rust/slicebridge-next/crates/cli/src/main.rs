@@ -188,7 +188,15 @@ fn execute_call(name: &str, input: serde_json::Result<Value>) -> ExitCode {
     let value = match input {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("{error}");
+            // Keep transport/input failures machine-readable, just like engine errors.
+            // Neither an unreadable file nor invalid JSON reaches the dispatcher.
+            let diagnostic = if error.is_io() {
+                json!({"code":"input_read_failed","message":error.to_string()})
+            } else {
+                json!({"code":"invalid_json","message":error.to_string(),
+                    "line":error.line(),"column":error.column()})
+            };
+            eprintln!("{diagnostic}");
             return ExitCode::FAILURE;
         }
     };
