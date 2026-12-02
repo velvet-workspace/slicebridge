@@ -3,7 +3,7 @@
 `plan_intake.py` uses the Python standard library and the SliceCraft MCP stdio server. Use an executable built from the compatible experiment branch, not the legacy SliceBridge CLI. Choose distinct existing read and write roots. The output directory must be inside the write root; give the target naming slug explicitly. Selections may be files or folders. Example from PowerShell, with existing example paths replaced by your actual sandbox paths:
 
 ```powershell
-python .\plan_intake.py --exe 'D:\SliceCraft\slicecraft.exe' --read-root 'D:\QA\input' --write-root 'D:\QA\output' --output-dir 'D:\QA\output' --target-slug preview 'D:\QA\input\sample.3mf'
+python .\plan_intake.py --exe 'D:\SliceCraft\slicebridge-next-cli.exe' --read-root 'D:\QA\input' --write-root 'D:\QA\output' --output-dir 'D:\QA\output' --target-slug preview 'D:\QA\input\sample.3mf'
 ```
 
 The single JSON report on stdout includes the intake results and proposed output names. Exit 0 means all selections accepted or duplicate and output planning completed without rejected outputs; exit 2 denotes partial or tool failure; exit 1 denotes a caught transport/protocol error (argument parsing also uses exit 2). Inspect the report; names are suggestions, not reservations. No conversion, content validation, slicing, G-code, printer action or output creation is performed by this client. The client expects the pinned SliceCraft MCP protocol 2025-03-26, not generic interoperability.
