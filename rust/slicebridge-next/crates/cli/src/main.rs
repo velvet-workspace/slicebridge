@@ -177,6 +177,33 @@ fn parse_call_input(input: &str, reader: impl io::Read) -> serde_json::Result<Va
     }
 }
 
+// Read the original saved request bytes directly, without PowerShell pipeline
+// transcoding or the Windows argument length limit. Reuse the stdin parser.
+fn parse_call_file(path: &Path) -> serde_json::Result<Value> {
+    let file = std::fs::File::open(path).map_err(serde_json::Error::io)?;
+    parse_call_input("-", file)
+}
+
+fn execute_call(name: &str, input: serde_json::Result<Value>) -> ExitCode {
+    let value = match input {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match call(&Context::local(), &name.replace('-', "_"), value) {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", json!(error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -201,23 +228,10 @@ fn main() -> ExitCode {
             }
         }
         [command, name, input] if command == "call" => {
-            let value: Value = match parse_call_input(input, io::stdin().lock()) {
-                Ok(value) => value,
-                Err(error) => {
-                    eprintln!("{error}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match call(&Context::local(), &name.replace('-', "_"), value) {
-                Ok(value) => {
-                    println!("{value}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("{}", json!(error));
-                    ExitCode::FAILURE
-                }
-            }
+            execute_call(name, parse_call_input(input, io::stdin().lock()))
+        }
+        [command, name, flag, path] if command == "call" && flag == "--input-file" => {
+            execute_call(name, parse_call_file(Path::new(path)))
         }
         [command, rflag, read, wflag, write]
             if command == "mcp"
@@ -239,7 +253,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("Usage: slicebridge-next-cli commands | help <id> | call <id> <json|-> | mcp --automation-read-root <dir> --automation-write-root <dir>");
+            eprintln!("Usage: slicebridge-next-cli commands | help <id> | call <id> <json|-> | call <id> --input-file <path> | mcp --automation-read-root <dir> --automation-write-root <dir>");
             ExitCode::FAILURE
         }
     }
