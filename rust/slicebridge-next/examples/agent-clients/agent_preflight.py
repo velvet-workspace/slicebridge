@@ -14,7 +14,13 @@ def main():
     common=['--exe',a.exe,'--read-root',a.read_root,'--write-root',a.write_root]
     rc,preview=invoke('plan_intake.py',common+['--output-dir',a.output_dir,'--target-slug',a.target_slug,*a.selections])
     sources=[x['canonical_path'] for x in preview['intake']['items'] if x['status']=='accepted'] if preview['intake_ok'] else []
-    irc,inspection=invoke('batch_inspect.py',common+sources) if sources else (2,None)
+    try:
+        irc,inspection=invoke('batch_inspect.py',common+sources) if sources else (2,None)
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError,subprocess.SubprocessError) as e:
+        error=dict(code='inspection_transport_failed',message=str(e))
+        print(json.dumps(dict(schema='slicecraft.lab.agent-preflight.v1',notice='Inspection and name suggestions only; not conversion compatibility or reservation.',complete=False,preview=preview,inspection=None,inspection_error=error)))
+        print(json.dumps(dict(code='preflight_failed',message=str(e))),file=sys.stderr)
+        return 1
     complete=rc==0 and irc==0
     print(json.dumps(dict(schema='slicecraft.lab.agent-preflight.v1',notice='Inspection and name suggestions only; not conversion compatibility or reservation.',complete=complete,preview=preview,inspection=inspection)))
     return 0 if complete else 2
