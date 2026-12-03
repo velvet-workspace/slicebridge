@@ -294,6 +294,41 @@ fn component_length_limit_is_enforced() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn long_legal_source_names_get_unique_bounded_output_names() {
+    let t = TempTree::new("long-source");
+    let out = t.dir("out");
+    // 255 UTF-16 units including extension; the target suffix would overflow.
+    let stem = format!("{}\u{1f680}{}", "a".repeat(240), "b".repeat(9));
+    let name = format!("{stem}.3mf");
+    assert_eq!(name.encode_utf16().count(), 255);
+    let a = t.file(&format!("a/{name}"), b"first");
+    let b = t.file(&format!("b/{name}"), b"second");
+    let request = input(vec![a.clone(), b.clone()], &out, "target-v1");
+    let plan = plan_outputs(&request).unwrap();
+    assert_eq!(plan.planned, 2, "{plan:?}");
+    let first = planned_name(&plan.items[0]);
+    let second = planned_name(&plan.items[1]);
+    assert!(first.ends_with("-target-v1.3mf"));
+    assert!(second.ends_with("-target-v1-2.3mf"));
+    for name in [&first, &second] {
+        assert!(name.encode_utf16().count() <= 255);
+        check_output_file_name(name).unwrap();
+    }
+    assert_eq!(listing(&out), Vec::<String>::new());
+    assert_eq!(fs::read(&a).unwrap(), b"first");
+    assert_eq!(fs::read(&b).unwrap(), b"second");
+    assert_eq!(plan, plan_outputs(&request).unwrap());
+    // A later plan must disambiguate against an existing file, too.
+    let existing = t.file(&format!("out/{first}"), b"keep");
+    let next = plan_outputs(&request).unwrap();
+    assert_eq!(next.planned, 2);
+    assert_eq!(planned_name(&next.items[0]), second);
+    assert!(planned_name(&next.items[1]).ends_with("-target-v1-3.3mf"));
+    assert_eq!(fs::read(existing).unwrap(), b"keep");
+}
+
 #[test]
 fn reserved_device_stem_is_rejected_per_source() {
     let t = TempTree::new("reserved");

@@ -226,11 +226,26 @@ fn key(path: &Path) -> String {
 }
 
 fn candidate_name(stem: &str, slug: &str, attempt: u32) -> String {
-    if attempt == 1 {
-        format!("{stem}-{slug}.3mf")
+    let suffix = if attempt == 1 {
+        format!("-{slug}.3mf")
     } else {
-        format!("{stem}-{slug}-{attempt}.3mf")
+        format!("-{slug}-{attempt}.3mf")
+    };
+    // The validated ASCII slug and bounded ordinal leave space for a stem.
+    // Shorten only the stem, on a Unicode scalar boundary, and recalculate
+    // the budget for each collision attempt. The normal name check and
+    // filesystem collision probes still apply to every generated candidate.
+    let budget = MAX_COMPONENT_UNITS - suffix.encode_utf16().count();
+    let mut units = 0;
+    let mut end = 0;
+    for (offset, ch) in stem.char_indices() {
+        units += ch.len_utf16();
+        if units > budget {
+            break;
+        }
+        end = offset + ch.len_utf8();
     }
+    format!("{}{suffix}", &stem[..end])
 }
 
 /// Finds the first free candidate for one source, trying at most
