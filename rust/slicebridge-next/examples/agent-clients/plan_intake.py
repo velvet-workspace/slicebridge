@@ -55,9 +55,15 @@ def main():
         return 2
     sources = [x["canonical_path"] for x in intake["items"] if x["status"] == "accepted"]
     if sources:
-        ok, plan = invoke(exe, read, write, "project_output_plan",
-                          {"sources": sources, "output_dir": str(a.output_dir.absolute()),
-                           "target_slug": a.target_slug})
+        try:
+            ok, plan = invoke(exe, read, write, "project_output_plan",
+                              {"sources": sources, "output_dir": str(a.output_dir.absolute()),
+                               "target_slug": a.target_slug})
+        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as e:
+            report["output_plan_error"] = {"code": "output_plan_transport_failed", "message": str(e)}
+            print(json.dumps(report))
+            print(json.dumps({"code": "preview_transport_failed", "message": str(e)}), file=sys.stderr)
+            return 1
         report.update(output_plan_ok=ok, output_plan=plan)
     print(json.dumps(report))
     complete = bool(sources) and report["output_plan_ok"] and not report["output_plan"]["rejected"]
