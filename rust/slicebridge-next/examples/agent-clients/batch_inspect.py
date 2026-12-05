@@ -6,8 +6,18 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("exe","read-root","write-root"):
         p.add_argument("--"+name, required=True, type=Path)
-    p.add_argument("sources", nargs="+", type=Path)
+    p.add_argument("--sources-json-stdin", action="store_true", help="Read a JSON array of source paths from stdin instead of argv")
+    p.add_argument("sources", nargs="*", type=Path)
     a=p.parse_args()
+    if a.sources_json_stdin:
+        if a.sources:
+            p.error("choose source arguments or --sources-json-stdin, not both")
+        values=json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        if not isinstance(values,list) or not values or any(not isinstance(v,str) or not v for v in values):
+            p.error("stdin must contain a nonempty JSON array of source path strings")
+        a.sources=[Path(v) for v in values]
+    elif not a.sources:
+        p.error("provide source arguments or --sources-json-stdin")
     read,write=a.read_root.resolve(strict=True),a.write_root.resolve(strict=True)
     if not read.is_dir() or not write.is_dir() or read==write:
         p.error("choose distinct existing directories")
