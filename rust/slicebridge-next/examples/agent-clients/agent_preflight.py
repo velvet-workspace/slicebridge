@@ -49,10 +49,20 @@ def emit_report(preview,inspection,complete,**extra):
 def main():
     p=argparse.ArgumentParser(description='Read-only intake, name preview and content inspection')
     for k in ('exe','read-root','write-root','output-dir','target-slug'): p.add_argument('--'+k,required=True)
-    p.add_argument('selections',nargs='+')
-    a=p.parse_args()
+    p.add_argument("--selections-json-stdin", action="store_true", help="Read a JSON array of selection paths from stdin instead of argv")
+    p.add_argument("selections", nargs="*")
+    a = p.parse_args()
+    if a.selections_json_stdin:
+        if a.selections:
+            p.error("choose selection arguments or --selections-json-stdin, not both")
+        values = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v for v in values):
+            p.error("stdin must contain a nonempty JSON array of selection path strings")
+        a.selections = values
+    elif not a.selections:
+        p.error("provide selection arguments or --selections-json-stdin")
     common=['--exe',a.exe,'--read-root',a.read_root,'--write-root',a.write_root]
-    rc,preview=invoke('plan_intake.py',common+['--output-dir',a.output_dir,'--target-slug',a.target_slug,*a.selections],allowed_codes=(0,1,2))
+    rc,preview=invoke('plan_intake.py',common+['--output-dir',a.output_dir,'--target-slug',a.target_slug,'--selections-json-stdin'],allowed_codes=(0,1,2),stdin_json=a.selections)
     if rc==1:
         emit_report(preview,None,False)
         return 1
