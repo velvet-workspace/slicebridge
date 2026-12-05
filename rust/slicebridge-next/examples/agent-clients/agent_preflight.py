@@ -1,8 +1,8 @@
-﻿import argparse,json,subprocess,sys
+import argparse,json,subprocess,sys
 from pathlib import Path
 
-def invoke(name,args,allowed_codes=(0,2)):
-    p=subprocess.run([sys.executable,str(Path(__file__).resolve().parent/name),*args],capture_output=True,text=True,encoding='utf-8',timeout=90)
+def invoke(name,args,allowed_codes=(0,2),stdin_json=None):
+    p=subprocess.run([sys.executable,str(Path(__file__).resolve().parent/name),*args],capture_output=True,text=True,encoding='utf-8',timeout=90,input=None if stdin_json is None else json.dumps(stdin_json))
     if p.returncode not in allowed_codes or not p.stdout.strip(): raise RuntimeError(name+': '+p.stderr)
     result=json.loads(p.stdout)
     if p.returncode==1:
@@ -58,7 +58,7 @@ def main():
         return 1
     sources=[x['canonical_path'] for x in preview['intake']['items'] if x['status']=='accepted'] if preview['intake_ok'] else []
     try:
-        irc,inspection=invoke('batch_inspect.py',common+sources) if sources else (2,None)
+        irc,inspection=invoke('batch_inspect.py',common+['--sources-json-stdin'],stdin_json=sources) if sources else (2,None)
     except (OSError,ValueError,KeyError,TypeError,RuntimeError,subprocess.SubprocessError) as e:
         error=dict(code='inspection_transport_failed',message=str(e))
         emit_report(preview,None,False,inspection_error=error)
