@@ -38,15 +38,25 @@ def main():
     for arg in ("exe", "read-root", "write-root", "output-dir"):
         p.add_argument("--"+arg, required=True, type=Path)
     p.add_argument("--target-slug", required=True)
-    p.add_argument("selections", nargs="+", type=Path)
+    p.add_argument("--selections-json-stdin", action="store_true", help="Read a JSON array of selection paths from stdin instead of argv")
+    p.add_argument("selections", nargs="*")
     a = p.parse_args()
+    if a.selections_json_stdin:
+        if a.selections:
+            p.error("choose selection arguments or --selections-json-stdin, not both")
+        values = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v for v in values):
+            p.error("stdin must contain a nonempty JSON array of selection path strings")
+        a.selections = values
+    elif not a.selections:
+        p.error("provide selection arguments or --selections-json-stdin")
     exe = a.exe.resolve(strict=True)
     read = a.read_root.resolve(strict=True)
     write = a.write_root.resolve(strict=True)
     if read == write or not read.is_dir() or not write.is_dir():
         p.error("choose distinct existing read/write roots")
     ok, intake = invoke(exe, read, write, "project_intake",
-                        {"selections": [str(s.absolute()) for s in a.selections]})
+                        {"selections": [str(Path(s).absolute()) for s in a.selections]})
     report = {"schema": "slicecraft.lab.intake-output-preview.v1",
               "notice": "Metadata/name preview only; no content validation, reservation or conversion.",
               "intake_ok": ok, "intake": intake, "output_plan_ok": None, "output_plan": None}
