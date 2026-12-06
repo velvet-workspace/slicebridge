@@ -43,6 +43,7 @@ fn queue_display_paths(status: &Value, suppressed_source: Option<&str>) -> Vec<S
 fn append_queue_files(
     mut existing: Vec<PathBuf>,
     incoming: Vec<PathBuf>,
+    locale: Locale,
 ) -> Result<Vec<PathBuf>, String> {
     let mut known: BTreeSet<String> = existing
         .iter()
@@ -51,7 +52,11 @@ fn append_queue_files(
     for path in incoming {
         if known.insert(path.to_string_lossy().to_lowercase()) {
             if existing.len() >= 200 {
-                return Err("You can queue a maximum of 200 3MF files".into());
+                return Err(match locale {
+                    Locale::He => "מותר להוסיף לכל היותר 200 קבצים.",
+                    Locale::En => "You can queue a maximum of 200 projects.",
+                }
+                .into());
             }
             existing.push(path);
         }
@@ -61,7 +66,7 @@ fn append_queue_files(
 
 #[cfg(test)]
 mod append_queue_files_tests {
-    use super::append_queue_files;
+    use super::{append_queue_files, source_add_error_feedback, Locale};
     use std::path::PathBuf;
 
     #[test]
@@ -73,7 +78,7 @@ mod append_queue_files_tests {
             PathBuf::from("y.3mf"),
         ];
         assert_eq!(
-            append_queue_files(existing, incoming).unwrap(),
+            append_queue_files(existing, incoming, Locale::En).unwrap(),
             ["z.3mf", "m.3mf", "a.3mf", "y.3mf"]
                 .into_iter()
                 .map(PathBuf::from)
@@ -86,11 +91,22 @@ mod append_queue_files_tests {
         let existing: Vec<PathBuf> = (0..200)
             .map(|index| PathBuf::from(format!("{index}.3mf")))
             .collect();
+        let duplicate = vec![PathBuf::from("0.3MF")];
         assert_eq!(
-            append_queue_files(existing.clone(), vec![PathBuf::from("0.3MF")]).unwrap(),
+            append_queue_files(existing.clone(), duplicate, Locale::He).unwrap(),
             existing
         );
-        assert!(append_queue_files(existing, vec![PathBuf::from("new.3mf")]).is_err());
+        let extra = vec![PathBuf::from("new.3mf")];
+        let en = append_queue_files(existing.clone(), extra.clone(), Locale::En).unwrap_err();
+        let he = append_queue_files(existing, extra, Locale::He).unwrap_err();
+        assert_eq!(
+            source_add_error_feedback(Locale::En, &en),
+            "Could not add projects: You can queue a maximum of 200 projects."
+        );
+        assert_eq!(
+            source_add_error_feedback(Locale::He, &he),
+            "לא ניתן להוסיף קבצים: מותר להוסיף לכל היותר 200 קבצים."
+        );
     }
 }
 
@@ -2116,7 +2132,7 @@ impl SliceBridgeWindow {
             if incoming.is_empty() {
                 return Ok(Vec::new());
             }
-            append_queue_files(existing, incoming)
+            append_queue_files(existing, incoming, self.locale)
         });
         match combined {
             Ok(files) if !files.is_empty() => {
