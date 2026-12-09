@@ -202,14 +202,61 @@ pub(crate) fn rewrite_model_paint_stream<R: BufRead, W: Write>(
     output: W,
     mapping: &BTreeMap<u32, u32>,
 ) -> Result<(), String> {
+    rewrite_model_paint_stream_with_layout(input, output, mapping, None)
+}
+
+pub(crate) fn rewrite_model_paint_stream_with_layout<R: BufRead, W: Write>(
+    input: R,
+    output: W,
+    mapping: &BTreeMap<u32, u32>,
+    mut layout: Option<&mut crate::plate_layout::Rebase>,
+) -> Result<(), String> {
     let mut reader = Reader::from_reader(input);
     let mut writer = Writer::new(output);
     let mut buf = Vec::new();
+    let mut depth = 0usize;
+    let mut in_build = false;
     loop {
         let event = reader
             .read_event_into(&mut buf)
             .map_err(|e| format!("invalid model XML: {e}"))?;
-        match event {
+        // Only the root build's direct items describe plate placement.
+        // Object component transforms and mesh vertices are never rebased.
+        if layout.is_some() {
+            match &event {
+                Event::Start(start) => {
+                    if depth == 1 && start.local_name().as_ref() == "build" {
+                        in_build = true;
+                    }
+                    depth += 1;
+                }
+                Event::End(end) => {
+                    if depth == 2 && end.local_name().as_ref() == "build" {
+                        in_build = false;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        let updated = match &event {
+            Event::Start(start)
+                if in_build && depth == 3 && start.local_name().as_ref() == "item" =>
+            {
+                Some(Event::Start(
+                    layout.as_deref_mut().unwrap().rewrite_item(start)?,
+                ))
+            }
+            Event::Empty(start)
+                if in_build && depth == 2 && start.local_name().as_ref() == "item" =>
+            {
+                Some(Event::Empty(
+                    layout.as_deref_mut().unwrap().rewrite_item(start)?,
+                ))
+            }
+            _ => None,
+        };
+        match updated.unwrap_or(event) {
             Event::Start(start) if start.local_name().as_ref() == "triangle" => {
                 writer
                     .write_event(Event::Start(rewrite_triangle(&start, mapping)?))
@@ -226,6 +273,9 @@ pub(crate) fn rewrite_model_paint_stream<R: BufRead, W: Write>(
                 .map_err(|e| format!("model XML output: {e}"))?,
         }
         buf.clear();
+    }
+    if let Some(layout) = layout {
+        layout.finish()?;
     }
     Ok(())
 }

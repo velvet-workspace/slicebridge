@@ -357,6 +357,20 @@ static REGISTRY: &[ToolSpec] = &[
         run: conversion::convert_qidi,
     },
     ToolSpec {
+        id: "project_plan_installed",
+        summary: "Validate a source using freshly resolved supported installed OEM profiles (QIDI X-Plus 5 or Snapmaker U1); no writes",
+        read_only: true,
+        schema: schema::<conversion::QidiPlanInput>,
+        run: conversion::plan_installed,
+    },
+    ToolSpec {
+        id: "project_convert_installed",
+        summary: "Create a new editable 3MF directly from supported installed OEM profiles; no intermediate bundle, overwrite, slicing or printing",
+        read_only: false,
+        schema: schema::<conversion::QidiConvertInput>,
+        run: conversion::convert_installed,
+    },
+    ToolSpec {
         id: "project_convert_batch",
         summary: "Convert 1 to 200 editable 3MF projects with ordered per-file receipts; no overwrite, slicing or printing",
         read_only: false,

@@ -30,7 +30,7 @@ pub(super) struct ConvertInput {
 pub(super) struct QidiPlanInput {
     /// Editable source 3MF, which will not be changed.
     source: PathBuf,
-    /// Explicit installed QIDI selection, resolved afresh; no caller-supplied profiles.
+    /// Explicit installed OEM selection, resolved afresh; no caller-supplied profiles.
     selection: qidi_commands::QidiInput,
 }
 
@@ -38,7 +38,7 @@ pub(super) struct QidiPlanInput {
 #[serde(deny_unknown_fields)]
 pub(super) struct QidiConvertInput {
     source: PathBuf,
-    /// Explicit installed QIDI selection, resolved afresh; no caller-supplied profiles.
+    /// Explicit installed OEM selection, resolved afresh; no caller-supplied profiles.
     selection: qidi_commands::QidiInput,
     /// New .3mf file in an existing output directory; overwrite is forbidden.
     destination: PathBuf,
@@ -136,6 +136,13 @@ pub(super) fn plan_qidi(ctx: &Context, value: Value) -> Result<Value, CommandErr
     plan_bundle(&source, &bundle, "fresh_qidi_selection")
 }
 
+pub(super) fn plan_installed(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: QidiPlanInput = decode(value)?;
+    let source = source(ctx, &input.source)?;
+    let bundle = qidi_commands::assemble_installed_selection(ctx, input.selection)?;
+    plan_bundle(&source, &bundle, "fresh_installed_selection")
+}
+
 fn plan_bundle(source: &Path, bundle: &Value, profile_source: &str) -> Result<Value, CommandError> {
     let validation = slicebridge_3mf_probe::validate_native_autonomous_input(bundle, source)
         .map_err(|e| error("planning_failed", e))?;
@@ -162,6 +169,14 @@ pub(super) fn convert_qidi(ctx: &Context, value: Value) -> Result<Value, Command
     let output = destination(ctx, &input.destination)?;
     let source = source(ctx, &input.source)?;
     let bundle = qidi_commands::assemble_selection(ctx, input.selection)?;
+    convert_bundle(&output, &source, &bundle)
+}
+
+pub(super) fn convert_installed(ctx: &Context, value: Value) -> Result<Value, CommandError> {
+    let input: QidiConvertInput = decode(value)?;
+    let output = destination(ctx, &input.destination)?;
+    let source = source(ctx, &input.source)?;
+    let bundle = qidi_commands::assemble_installed_selection(ctx, input.selection)?;
     convert_bundle(&output, &source, &bundle)
 }
 

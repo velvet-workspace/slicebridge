@@ -534,6 +534,19 @@ pub fn convert_archive_experimental(
         )?;
     }
 
+    let mut plate_rebase = if crate::plate_layout::Rebase::applicable(&actual_source, &settings) {
+        match src.by_name("Metadata/model_settings.config") {
+            Ok(entry) => {
+                let xml = read_part(entry, "source plate layout")?;
+                crate::plate_layout::Rebase::new(&xml, &actual_source, &settings)?
+            }
+            Err(zip::result::ZipError::FileNotFound) => None,
+            Err(error) => return Err(format!("source plate layout: {error}")),
+        }
+    } else {
+        None
+    };
+
     let stage = Stage(fresh_stage_path(parent, "convert")?);
     let file = OpenOptions::new()
         .write(true)
@@ -555,10 +568,15 @@ pub fn convert_archive_experimental(
             let options = entry.options();
             dst.start_file(&name, options)
                 .map_err(|e| format!("3MF ZIP output {name}: {e}"))?;
-            crate::paint::rewrite_model_paint_stream(
+            crate::paint::rewrite_model_paint_stream_with_layout(
                 BufReader::new(entry.by_ref().take(MAX_MODEL_XML_BYTES + 1)),
                 &mut dst,
                 &paint_map,
+                if name == "3D/3dmodel.model" {
+                    plate_rebase.as_mut()
+                } else {
+                    None
+                },
             )?;
             continue;
         }
@@ -593,6 +611,9 @@ pub fn convert_archive_experimental(
         }
     }
 
+    if let Some(layout) = &plate_rebase {
+        layout.finish()?;
+    }
     if !had_settings {
         dst.start_file(
             "Metadata/project_settings.config",

@@ -228,6 +228,7 @@ fn bind_qidi_project_material_identity(
     }
     let mut ids = Vec::with_capacity(slots.len());
     let mut indices = Vec::with_capacity(slots.len());
+    let mut support_flags = Vec::with_capacity(slots.len());
     for (index, slot) in slots.iter().enumerate() {
         let material = slot
             .get("type")
@@ -271,12 +272,46 @@ fn bind_qidi_project_material_identity(
                     index + 1
                 )
             })?;
+        // QIDIStudio 2.07.02.73 defines a single false default in
+        // PrintConfig.cpp. Its CLI checks that the project has one support
+        // flag per virtual filament when it computes missing flush volumes.
+        // Material-specific OEM declarations take precedence over that
+        // native default; never copy the first material flag to other slots.
+        let support_flag = match leaf.get("filament_is_support") {
+            None => "0",
+            Some(raw) => match raw.as_array().map(Vec::as_slice) {
+                Some([value]) => match value {
+                    Value::String(s) if s == "0" || s == "1" => s.as_str(),
+                    Value::Bool(false) => "0",
+                    Value::Bool(true) => "1",
+                    Value::Number(n) if n.as_i64() == Some(0) => "0",
+                    Value::Number(n) if n.as_i64() == Some(1) => "1",
+                    _ => {
+                        return Err(format!(
+                            "QIDI slot {} invalid filament_is_support value",
+                            index + 1
+                        ))
+                    }
+                },
+                _ => {
+                    return Err(format!(
+                        "QIDI slot {} requires one OEM filament_is_support value",
+                        index + 1
+                    ))
+                }
+            },
+        };
+        support_flags.push(json!(support_flag));
         ids.push(json!(id));
         indices.push(json!((index + 1).to_string()));
     }
     project.remove("filament_id");
     project.insert("filament_ids".to_owned(), Value::Array(ids));
     project.insert("filament_self_index".to_owned(), Value::Array(indices));
+    project.insert(
+        "filament_is_support".to_owned(),
+        Value::Array(support_flags),
+    );
     Ok(())
 }
 
@@ -463,6 +498,27 @@ mod tests {
             request, before,
             "source and verified OEM snapshots must remain unchanged"
         );
+    }
+
+    #[test]
+    fn qidi_emits_one_oem_support_flag_per_virtual_filament() {
+        let mut request = qidi_request();
+        let plan = build_native_conversion_plan(&request).unwrap();
+        let completed = compose_project_settings(&plan).unwrap();
+        assert_eq!(
+            completed["filament_is_support"],
+            json!(["0", "0", "0", "0", "0"])
+        );
+        request["bundle"]["profile"]["project_settings"]["filament_is_support"] = json!(["1"]);
+        request["bundle"]["material_settings"]["PETG"]["filament_is_support"] = json!(["1"]);
+        let plan = build_native_conversion_plan(&request).unwrap();
+        let completed = compose_project_settings(&plan).unwrap();
+        assert_eq!(
+            completed["filament_is_support"],
+            json!(["0", "0", "0", "0", "1"])
+        );
+        request["bundle"]["material_settings"]["PETG"]["filament_is_support"] = json!(["0", "1"]);
+        assert!(plan_error(&request).contains("filament_is_support"));
     }
 
     #[test]
@@ -761,17 +817,10 @@ mod tests {
     }
 
     #[test]
-    fn non_c5_targets_never_gain_or_rewrite_support_flags() {
-        for (target, model) in [
-            ("u1", "Snapmaker U1"),
-            ("cc2", "Elegoo Centauri Carbon 2"),
-            ("qidi", "X-Plus 5"),
-        ] {
-            let mut request = if target == "qidi" {
-                qidi_request()
-            } else {
-                bundle_request()
-            };
+    fn unrelated_targets_never_gain_or_rewrite_support_flags() {
+        // QIDI is now covered separately by its native per-slot requirement.
+        for (target, model) in [("u1", "Snapmaker U1"), ("cc2", "Elegoo Centauri Carbon 2")] {
+            let mut request = bundle_request();
             request["bundle"]["target"] = json!(target);
             request["bundle"]["profile"]["name"] = json!(target);
             request["bundle"]["profile"]["display_name"] = json!(model);
