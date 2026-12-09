@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn geometry_only_source_preserves_inspection_and_diagnostic() {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../tests/fixtures/native-geometry-only.3mf")
+            .join("tests/fixtures/native-geometry-only.3mf")
             .canonicalize().unwrap();
         let before = fs::read(&source).unwrap();
         let mut w = Workspace::default();
