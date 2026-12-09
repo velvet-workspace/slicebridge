@@ -85,7 +85,8 @@ fn inspect_with_source_details(source: &std::path::Path) -> Result<Value, Comman
         }
         Err(detail_error) => {
             let mut geometry = call(&ctx, "project_inspect", json!({"source":source}))?;
-            geometry["source_details_error"] = json!({"code":detail_error.code,"message":detail_error.message});
+            geometry["source_details_error"] =
+                json!({"code":detail_error.code,"message":detail_error.message});
             Ok(geometry)
         }
     }
@@ -268,6 +269,25 @@ impl Workspace {
         (self.destination.is_some() && saved.is_absolute()).then_some(saved)
     }
 
+    /// Only the successfully saved project and its committed installed OEM selection
+    /// can be handed to the local target application. A bundle alone has no
+    /// trusted installation association.
+    pub fn saved_installed_target(&self) -> Option<(PathBuf, PathBuf)> {
+        let saved = self.saved_project()?;
+        let manifest = PathBuf::from(self.installed.as_ref()?.args["manifest"].as_str()?);
+        Some((manifest, saved))
+    }
+
+    pub fn open_saved_in_target(
+        &self,
+    ) -> Result<slicebridge_next_engine::OpenReceipt, CommandError> {
+        let (manifest, saved) = self.saved_installed_target().ok_or_else(|| CommandError {
+            code: "no_saved_installed_target",
+            message: "Convert with an installed target before opening its slicer".to_owned(),
+        })?;
+        slicebridge_next_engine::launch_from_local_selection(&Context::local(), &manifest, &saved)
+    }
+
     pub fn installed(&self) -> Option<&InstalledSelection> {
         self.installed.as_ref()
     }
@@ -348,6 +368,34 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_open_requires_current_successful_installed_conversion() {
+        let mut w = Workspace::default();
+        let root = std::env::temp_dir();
+        let source = root.join("source.3mf");
+        let output = root.join("output.3mf");
+        let manifest = root.join("OEM.json");
+        w.select(Selection::Source, source);
+        w.select_installed(InstalledSelection {
+            args: json!({"manifest":manifest}),
+            generic: true,
+        });
+        w.select(Selection::Destination, output.clone());
+        assert!(w.saved_installed_target().is_none());
+        w.finish(Action::Convert, Ok(json!({"destination":output})));
+        assert_eq!(w.saved_installed_target(), Some((manifest, output.clone())));
+        w.select(Selection::Destination, root.join("another.3mf"));
+        assert!(w.saved_installed_target().is_none());
+        w.select(Selection::Bundle, root.join("bundle.json"));
+        w.select(Selection::Destination, output.clone());
+        w.finish(Action::Convert, Ok(json!({"destination":output})));
+        assert!(w.saved_installed_target().is_none());
+        assert_eq!(
+            w.open_saved_in_target().unwrap_err().code,
+            "no_saved_installed_target"
+        );
+    }
     use std::fs;
 
     fn source_fixture() -> PathBuf {
@@ -361,7 +409,8 @@ mod tests {
     fn native_inspection_exposes_source_materials_and_nozzle() {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../tests/fixtures/bambu-mixed-three.3mf")
-            .canonicalize().unwrap();
+            .canonicalize()
+            .unwrap();
         let before = fs::read(&source).unwrap();
         let mut w = Workspace::default();
         w.select(Selection::Source, source.clone());
@@ -380,7 +429,8 @@ mod tests {
     fn geometry_only_source_preserves_inspection_and_diagnostic() {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/native-geometry-only.3mf")
-            .canonicalize().unwrap();
+            .canonicalize()
+            .unwrap();
         let before = fs::read(&source).unwrap();
         let mut w = Workspace::default();
         w.select(Selection::Source, source.clone());
@@ -390,7 +440,10 @@ mod tests {
         assert!(inspected["source_details"].is_null());
         let diagnostic = &inspected["source_details_error"];
         assert!(diagnostic["code"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(diagnostic["message"].as_str().unwrap().contains("no filament information"));
+        assert!(diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("no filament information"));
         assert_eq!(fs::read(&source).unwrap(), before);
         w.finish(Action::Inspect, Ok(inspected.clone()));
         println!("GEOMETRY_ONLY={}", inspected);
@@ -410,7 +463,13 @@ mod tests {
         assert_eq!(w.source_inspection(), Some(&result));
         w.begin(Action::Plan);
         assert_eq!(w.source_inspection(), Some(&result));
-        w.finish(Action::Plan, Err(CommandError {code: "test_plan_failure", message: "fixture".into()}));
+        w.finish(
+            Action::Plan,
+            Err(CommandError {
+                code: "test_plan_failure",
+                message: "fixture".into(),
+            }),
+        );
         assert_eq!(w.source_inspection(), Some(&result));
         w.select(Selection::Destination, PathBuf::from("output.3mf"));
         assert_eq!(w.source_inspection(), Some(&result));
@@ -680,8 +739,21 @@ mod explicit_material_tests {
         assert_eq!(types, ["PLA", "PETG", "ABS"]);
         let rows = converted_material_rows(&result);
         assert_eq!(rows.len(), 3);
-        for (index, slot) in result["receipt"]["slots"].as_array().unwrap().iter().enumerate() {
-            assert_eq!(rows[index], format!("#{} | {} | {}", index + 1, slot["type"].as_str().unwrap(), slot["color"].as_str().unwrap()));
+        for (index, slot) in result["receipt"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                rows[index],
+                format!(
+                    "#{} | {} | {}",
+                    index + 1,
+                    slot["type"].as_str().unwrap(),
+                    slot["color"].as_str().unwrap()
+                )
+            );
         }
         assert!(converted_material_rows(&json!({})).is_empty());
         println!("UI_MATERIAL_ROWS={}", rows.join("; "));
@@ -706,7 +778,11 @@ mod explicit_material_tests {
         assert_eq!(w.source_inspection(), Some(&reopened));
         assert_eq!(std::fs::read(&saved).unwrap(), saved_before);
         assert_eq!(std::fs::read(&source).unwrap(), before);
-        println!("REOPENED_SAVED_PROJECT={} triangles={}", saved.display(), reopened["triangles"]);
+        println!(
+            "REOPENED_SAVED_PROJECT={} triangles={}",
+            saved.display(),
+            reopened["triangles"]
+        );
         w.clear_target();
         assert!(w.destination().is_none() && w.request(Action::Convert).is_none());
         println!("retained mixed-material output: {}", dest.display());
@@ -830,11 +906,16 @@ mod snapmaker_installed_selection_tests {
         let before = std::fs::read(&source).unwrap();
         let defaults = read_machine_defaults(&path, "Snapmaker U1 (0.4 nozzle)").unwrap();
         let catalog = read_installed_catalog(&path).unwrap();
-        let selected = InstalledSelection::from_defaults(&defaults).unwrap()
-            .with_catalog_materials(&catalog, &[
-                "Generic PLA @U1 0.4 nozzle".to_string(),
-                "Generic PETG @U1 0.4 nozzle".to_string(),
-            ]).unwrap();
+        let selected = InstalledSelection::from_defaults(&defaults)
+            .unwrap()
+            .with_catalog_materials(
+                &catalog,
+                &[
+                    "Generic PLA @U1 0.4 nozzle".to_string(),
+                    "Generic PETG @U1 0.4 nozzle".to_string(),
+                ],
+            )
+            .unwrap();
         let mut workspace = Workspace::default();
         workspace.select(Selection::Source, source.clone());
         workspace.select_installed(selected);
@@ -842,7 +923,11 @@ mod snapmaker_installed_selection_tests {
         assert_eq!(plan["profile_source"], "fresh_installed_selection");
         let destination = root.join("direct-ui-semantic.3mf");
         workspace.select(Selection::Destination, destination.clone());
-        let result = workspace.request(Action::Convert).unwrap().execute().unwrap();
+        let result = workspace
+            .request(Action::Convert)
+            .unwrap()
+            .execute()
+            .unwrap();
         assert_eq!(result["target"], "u1");
         // GPUI enables serde_json/preserve_order transitively. Compare the
         // complete archive, allowing only JSON object member ordering.
@@ -866,7 +951,10 @@ mod snapmaker_installed_selection_tests {
                 b.sort_all_objects();
                 assert!(a == b, "project settings differ");
             } else {
-                assert!(actual_bytes == expected_bytes, "archive member differs: {name}");
+                assert!(
+                    actual_bytes == expected_bytes,
+                    "archive member differs: {name}"
+                );
             }
         }
         assert_eq!(std::fs::read(source).unwrap(), before);

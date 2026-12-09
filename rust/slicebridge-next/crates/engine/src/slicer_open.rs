@@ -81,7 +81,7 @@ impl OpenPlan {
     /// Construct, but do not execute, the exact argv. No user-supplied flags.
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
-        command.arg(&self.project);
+        command.args(self.args());
         command
     }
 }

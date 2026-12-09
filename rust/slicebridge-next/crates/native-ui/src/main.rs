@@ -40,6 +40,7 @@ struct InspectWindow {
     busy: bool,
     active: Option<Action>,
     dialog_error: Option<String>,
+    open_notice: Option<(PathBuf, String)>,
     language: Language,
     installed: Option<Value>,
     catalog: Option<(PathBuf, Value)>,
@@ -52,6 +53,28 @@ struct InspectWindow {
 }
 
 impl InspectWindow {
+    fn open_saved_in_target(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.workspace.saved_installed_target().is_none() {
+            return;
+        }
+        self.dialog_error = None;
+        self.open_notice = None;
+        match self.workspace.open_saved_in_target() {
+            Ok(receipt) => {
+                let message = format!(
+                    "{}: {} (PID {}). {}",
+                    self.language.t("Slicer process started", "\u{05d4}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8} \u{05d4}\u{05d5}\u{05e4}\u{05e2}\u{05dc}"),
+                    receipt.slicer_id,
+                    receipt.process_id,
+                    self.language.t("Confirm editable import in the slicer.", "\u{05d9}\u{05e9} \u{05dc}\u{05d5}\u{05d5}\u{05d3}\u{05d0} \u{05d9}\u{05d1}\u{05d5}\u{05d0} \u{05e2}\u{05e8}\u{05d9}\u{05da} \u{05d1}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8}.")
+                );
+                self.open_notice = Some((receipt.project, message));
+            }
+            Err(e) => self.dialog_error = Some(format!("{}: {}", e.code, e.message)),
+        }
+        cx.notify();
+    }
+
     fn discover_profiles(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -267,6 +290,7 @@ impl InspectWindow {
         self.busy = true;
         self.active = Some(action);
         self.dialog_error = None;
+        self.open_notice = None;
         self.workspace.begin(action);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -353,44 +377,86 @@ fn source_preview(data: &Value, l: Language) -> Div {
     let details = &data["source_details"];
     if details.is_null() {
         if !data["source_details_error"].is_null() {
-            body = body.child(aligned(div().text_sm().text_color(rgb(MUTED)).child(
-                l.t("Source material details unavailable; geometry inspection succeeded.",
-                    "פרטי חומרי המקור אינם זמינים; בדיקת הגאומטריה הצליחה.")), l));
+            body = body.child(aligned(
+                div().text_sm().text_color(rgb(MUTED)).child(l.t(
+                    "Source material details unavailable; geometry inspection succeeded.",
+                    "פרטי חומרי המקור אינם זמינים; בדיקת הגאומטריה הצליחה.",
+                )),
+                l,
+            ));
             let diagnostic = &data["source_details_error"];
-            body = body.child(fact(l.t("Metadata diagnostic", "פרטי אבחון"),
-                format!("{}: {}", val(&diagnostic["code"], l),
-                    val(&diagnostic["message"], l)), l));
+            body = body.child(fact(
+                l.t("Metadata diagnostic", "פרטי אבחון"),
+                format!(
+                    "{}: {}",
+                    val(&diagnostic["code"], l),
+                    val(&diagnostic["message"], l)
+                ),
+                l,
+            ));
         }
         return body;
     }
     let metadata = &details["metadata"];
     let nozzle = &details["nozzle"];
     body = body
-        .child(fact(l.t("Source plates", "משטחי הדפסה במקור"),
+        .child(fact(
+            l.t("Source plates", "משטחי הדפסה במקור"),
             if metadata["plates"].as_u64() == Some(0) {
                 l.t("Not available", "לא זמין").to_owned()
-            } else { val(&metadata["plates"], l) }, l))
-        .child(fact(l.t("Source nozzle", "נחיר במקור"),
-            format!("{}{}", val(&nozzle["source_nozzle"], l),
+            } else {
+                val(&metadata["plates"], l)
+            },
+            l,
+        ))
+        .child(fact(
+            l.t("Source nozzle", "נחיר במקור"),
+            format!(
+                "{}{}",
+                val(&nozzle["source_nozzle"], l),
                 if nozzle["source_nozzle_assumed"].as_bool() == Some(true) {
                     l.t(" (assumed)", " (משוער)")
-                } else { "" }), l));
+                } else {
+                    ""
+                }
+            ),
+            l,
+        ));
     if let Some(materials) = metadata["filaments"].as_array() {
-        body = body.child(fact(l.t("Source material slots", "ערוצי חומר במקור"),
-            materials.len().to_string(), l));
+        body = body.child(fact(
+            l.t("Source material slots", "ערוצי חומר במקור"),
+            materials.len().to_string(),
+            l,
+        ));
         for material in materials.iter().take(32) {
-            body = body.child(aligned(div().text_sm().child(format!(
-                "#{} | {} | {}", val(&material["id"], l),
-                val(&material["type"], l), val(&material["color"], l))), l));
+            body = body.child(aligned(
+                div().text_sm().child(format!(
+                    "#{} | {} | {}",
+                    val(&material["id"], l),
+                    val(&material["type"], l),
+                    val(&material["color"], l)
+                )),
+                l,
+            ));
         }
         if materials.len() > 32 {
-            body = body.child(aligned(div().text_sm().child(format!(
-                "{} {}", l.t("Additional slots:", "ערוצים נוספים:"), materials.len()-32)), l));
+            body = body.child(aligned(
+                div().text_sm().child(format!(
+                    "{} {}",
+                    l.t("Additional slots:", "ערוצים נוספים:"),
+                    materials.len() - 32
+                )),
+                l,
+            ));
         }
     }
-    body.child(aligned(div().text_sm().text_color(rgb(MUTED)).child(l.t(
-        "Source metadata may include defaults. It does not establish target compatibility.",
-        "נתוני המקור עשויים לכלול ערכי ברירת מחדל ואינם מעידים על תאימות ליעד.")), l))
+    body.child(aligned(
+        div().text_sm().text_color(rgb(MUTED)).child(l.t(
+            "Source metadata may include defaults. It does not establish target compatibility.",
+            "נתוני המקור עשויים לכלול ערכי ברירת מחדל ואינם מעידים על תאימות ליעד.",
+        )),
+        l,
+    ))
 }
 fn status_title(action: Action, l: Language) -> &'static str {
     match action {
@@ -457,7 +523,10 @@ fn feedback(view: &InspectWindow, l: Language) -> Div {
             l,
         ),
         Ok(data) => match action {
-            Action::Inspect => aligned(div().child(l.t("Source inspection complete", "בדיקת המקור הושלמה")), l),
+            Action::Inspect => aligned(
+                div().child(l.t("Source inspection complete", "בדיקת המקור הושלמה")),
+                l,
+            ),
             Action::Plan => div()
                 .flex()
                 .flex_col()
@@ -927,6 +996,22 @@ impl Render for InspectWindow {
             );
         let mut result_panel = panel().child(feedback(self, l));
         if let Some(saved) = self.workspace.saved_project() {
+            if self.workspace.saved_installed_target().is_some() {
+                result_panel = result_panel.child(
+                    Button::new("open-target-slicer")
+                        .label(l.t("Open in target slicer", "\u{05e4}\u{05ea}\u{05d7} \u{05d1}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8} \u{05d4}\u{05d9}\u{05e2}\u{05d3}"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, _, cx| v.open_saved_in_target(cx))),
+                );
+                if let Some((path, notice)) = &self.open_notice {
+                    if path == &saved {
+                        result_panel = result_panel.child(aligned(
+                            div().text_sm().text_color(rgb(MUTED)).child(notice.clone()),
+                            l,
+                        ));
+                    }
+                }
+            }
             result_panel = result_panel.child(
                 Button::new("reopen-saved-project")
                     .label(l.t("Use saved project as source", "\u{05e4}\u{05ea}\u{05d7}\u{05d5} \u{05d0}\u{05ea} \u{05d4}\u{05e4}\u{05e8}\u{05d5}\u{05d9}\u{05e7}\u{05d8} \u{05d4}\u{05e9}\u{05de}\u{05d5}\u{05e8} \u{05db}\u{05de}\u{05e7}\u{05d5}\u{05e8}"))
