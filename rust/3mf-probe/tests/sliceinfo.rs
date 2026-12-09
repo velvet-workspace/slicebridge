@@ -384,3 +384,24 @@ fn nested_plate_children_and_output_are_stable_across_runs() {
     let out_first = parse(&first);
     assert_eq!(usage_of(named(&out_first, "filament")[1]), ("2.00", "2.00"));
 }
+
+#[test]
+fn target_nozzle_metadata_is_retargeted_on_each_plate() {
+    let xml = br#"<config><plate><metadata key="nozzle_diameters" value="0.4"/><metadata key="printer_model_id" value="OLD"/></plate><plate><metadata key="nozzle_diameters" value="0.4" extra="keep"></metadata></plate></config>"#;
+    let slots = two_slots();
+    let mapping = identity(&[1, 2]);
+    let raw =
+        sliceinfo::rewrite_slice_info_xml_for_target(xml, &slots, &mapping, "NEW", Some("0.6"))
+            .unwrap();
+    let parsed = parse(&raw);
+    let metadata = named(&parsed, "metadata");
+    assert_eq!(attr(metadata[0], "value"), Some("0.6"));
+    assert_eq!(attr(metadata[1], "value"), Some("NEW"));
+    assert_eq!(attr(metadata[2], "value"), Some("0.6"));
+    assert_eq!(attr(metadata[2], "extra"), Some("keep"));
+    let old = rewrite_slice_info_xml(xml, &slots, &mapping, "NEW").unwrap();
+    assert_eq!(
+        attr(named(&parse(&old), "metadata")[0], "value"),
+        Some("0.4")
+    );
+}

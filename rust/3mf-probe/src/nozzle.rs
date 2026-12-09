@@ -29,7 +29,7 @@ fn normalize(value: &Value) -> Result<&'static str, String> {
     Err(format!("unsupported nozzle diameter {input}"))
 }
 
-fn from_raw(raw: &Value) -> Result<Option<&'static str>, String> {
+pub(crate) fn from_raw(raw: &Value) -> Result<Option<&'static str>, String> {
     if raw.is_null() {
         return Ok(None);
     }

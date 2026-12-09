@@ -199,31 +199,39 @@ fn emit_slot_filaments(
 }
 
 /// Go `retargetPrinterModel`: `<metadata key="printer_model_id" value=..>`
-/// gets every `value` attribute replaced. Returns None when unchanged.
-fn retarget_printer_model(
+/// (and target nozzle metadata when provided) gets every `value` attribute replaced. Returns None when unchanged.
+fn retarget_machine_metadata(
     start: &BytesStart<'_>,
     model_id: &str,
+    nozzle: Option<&str>,
 ) -> Result<Option<BytesStart<'static>>, String> {
-    if model_id.is_empty() || start_local(start) != "metadata" {
+    if start_local(start) != "metadata" {
         return Ok(None);
     }
-    let mut is_model_key = false;
+    let mut replacement = None;
     for attr in start.attributes() {
         let attr = attr.map_err(|e| format!("slice_info metadata attribute: {e}"))?;
-        if attr_local(&attr) == "key" && attr_value(&attr)? == "printer_model_id" {
-            is_model_key = true;
+        if attr_local(&attr) == "key" {
+            let key = attr_value(&attr)?;
+            replacement = if key == "printer_model_id" && !model_id.is_empty() {
+                Some(model_id)
+            } else if key == "nozzle_diameters" {
+                nozzle
+            } else {
+                None
+            };
         }
     }
-    if !is_model_key {
+    let Some(replacement) = replacement else {
         return Ok(None);
-    }
+    };
     let mut rewritten = start.to_owned();
     rewritten.clear_attributes();
     for attr in start.attributes() {
         let attr = attr.map_err(|e| format!("slice_info metadata attribute: {e}"))?;
         if attr_local(&attr) == "value" {
             let key: &str = attr.key.as_ref();
-            rewritten.push_attribute((key, model_id));
+            rewritten.push_attribute((key, replacement));
         } else {
             // Preserve raw attribute bytes (including entity escaping).
             rewritten.push_attribute(attr);
@@ -288,7 +296,20 @@ pub fn rewrite_slice_info_xml(
     mapping: &BTreeMap<i32, i32>,
     model_id: &str,
 ) -> Result<Vec<u8>, String> {
+    rewrite_slice_info_xml_for_target(raw, slots, mapping, model_id, None)
+}
+
+pub(crate) fn rewrite_slice_info_xml_for_target(
+    raw: &[u8],
+    slots: &[Slot],
+    mapping: &BTreeMap<i32, i32>,
+    model_id: &str,
+    nozzle: Option<&str>,
+) -> Result<Vec<u8>, String> {
     validate(raw, slots, mapping, model_id)?;
+    if nozzle.is_some_and(|value| !matches!(value, "0.2" | "0.25" | "0.4" | "0.6" | "0.8")) {
+        return Err("invalid target nozzle metadata".into());
+    }
     let collected = collect_usage(raw, mapping)?;
     let parent = if collected.plates.is_empty() {
         "config"
@@ -312,7 +333,7 @@ pub fn rewrite_slice_info_xml(
                 if local == "plate" {
                     plate_index += 1;
                 }
-                let start = match retarget_printer_model(&start, model_id)? {
+                let start = match retarget_machine_metadata(&start, model_id, nozzle)? {
                     Some(changed) => changed,
                     None => start.into_owned(),
                 };
@@ -326,7 +347,7 @@ pub fn rewrite_slice_info_xml(
                 if local == "plate" {
                     plate_index += 1;
                 }
-                let start = match retarget_printer_model(&start, model_id)? {
+                let start = match retarget_machine_metadata(&start, model_id, nozzle)? {
                     Some(changed) => changed,
                     None => start.into_owned(),
                 };
