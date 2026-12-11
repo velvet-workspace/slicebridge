@@ -345,6 +345,74 @@ mod tests {
     }
 
     #[test]
+    fn repeated_object_occurrences_across_three_plates() {
+        let source = json!({"printer_model":"Bambu Lab P1S","printable_area":["0x0","256x0","256x256","0x256"]});
+        let target =
+            json!({"printer_model":"X-Plus 5","printable_area":["0x0","320x0","320x320","0x320"]});
+        // Plate membership order intentionally differs from build order.
+        let membership = br#"<config>
+          <plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="1"/></model_instance></plate>
+          <plate><metadata key="plater_id" value="2"/><model_instance><metadata key="object_id" value="9"/><metadata key="instance_id" value="0"/></model_instance><model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/></model_instance></plate>
+          <plate><metadata key="plater_id" value="3"/><model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="2"/></model_instance></plate>
+        </config>"#;
+        let input = br#"<model><resources><object id="7"><mesh><vertices><vertex x="1" y="2" z="3"/></vertices></mesh></object></resources><build>
+          <item objectid="7" transform="0 1 0 -1 0 0 0 0 1 317.2 20 3" printable="1"/>
+          <item objectid="9" transform="1 0 0 0 1 0 0 0 1 337.2 40 4"/>
+          <item objectid="7" transform="1 0 0 0 1 0 0 0 1 50 60 5"/>
+          <item objectid="7" transform="1 0 0 0 1 0 0 0 1 70 -227.2 6"/>
+        </build></model>"#;
+        let mut layout = Rebase::new(membership, source.as_object().unwrap(), &target)
+            .unwrap()
+            .unwrap();
+        let mut out = Vec::new();
+        crate::paint::rewrite_model_paint_stream_with_layout(
+            Cursor::new(input),
+            &mut out,
+            &BTreeMap::new(),
+            Some(&mut layout),
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(r#"vertex x="1" y="2" z="3""#));
+        let mut reader = Reader::from_str(&out);
+        let mut items = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Empty(tag) if tag.local_name().as_ref() == "item" => {
+                    let id = attribute(&tag, b"objectid").unwrap().unwrap();
+                    let t: Vec<f64> = attribute(&tag, b"transform")
+                        .unwrap()
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|v| v.parse().unwrap())
+                        .collect();
+                    items.push((id, t));
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert_eq!(items.len(), 4);
+        let expected = [
+            ("7", 394., 20., 3.),
+            ("9", 414., 40., 4.),
+            ("7", 50., 60., 5.),
+            ("7", 70., -304., 6.),
+        ];
+        for ((id, t), (eid, x, y, z)) in items.iter().zip(expected) {
+            assert_eq!(id, eid);
+            assert!(
+                (t[9] - x).abs() < 1e-8 && (t[10] - y).abs() < 1e-8 && (t[11] - z).abs() < 1e-8
+            );
+        }
+        assert_eq!(&items[0].1[..9], &[0., 1., 0., -1., 0., 0., 0., 0., 1.]);
+        layout.finish().unwrap();
+        // A fifth occurrence has no membership and must fail rather than guess.
+        let extra = BytesStart::from_content("item objectid=\"7\"", 4);
+        assert!(layout.rewrite_item(&extra).is_err());
+    }
+
+    #[test]
     fn next_row_changes_y_and_not_x() {
         let d = plate_delta(2, 2, (256., 256.), (320., 300.));
         assert_eq!(d.0, 0.);
