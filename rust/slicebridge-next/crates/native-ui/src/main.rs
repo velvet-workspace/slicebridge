@@ -54,25 +54,52 @@ struct InspectWindow {
 
 impl InspectWindow {
     fn open_saved_in_target(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.workspace.saved_installed_target().is_none() {
+        if self.busy {
             return;
         }
+        let Some((manifest, saved)) = self.workspace.saved_installed_target() else {
+            return;
+        };
+        self.busy = true;
         self.dialog_error = None;
-        self.open_notice = None;
-        match self.workspace.open_saved_in_target() {
-            Ok(receipt) => {
-                let message = format!(
-                    "{}: {} (PID {}). {}",
-                    self.language.t("Slicer process started", "\u{05d4}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8} \u{05d4}\u{05d5}\u{05e4}\u{05e2}\u{05dc}"),
-                    receipt.slicer_id,
-                    receipt.process_id,
-                    self.language.t("Confirm editable import in the slicer.", "\u{05d9}\u{05e9} \u{05dc}\u{05d5}\u{05d5}\u{05d3}\u{05d0} \u{05d9}\u{05d1}\u{05d5}\u{05d0} \u{05e2}\u{05e8}\u{05d9}\u{05da} \u{05d1}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8}.")
-                );
-                self.open_notice = Some((receipt.project, message));
-            }
-            Err(e) => self.dialog_error = Some(format!("{}: {}", e.code, e.message)),
-        }
+        self.open_notice = Some((
+            saved.clone(),
+            self.language
+                .t("Opening target slicer...", "\u{05e4}\u{05d5}\u{05ea}\u{05d7} \u{05d0}\u{05ea} \u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8} \u{05d4}\u{05d9}\u{05e2}\u{05d3}...")
+                .to_owned(),
+        ));
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    slicebridge_next_engine::launch_from_local_selection(
+                        &slicebridge_next_engine::Context::local(),
+                        &manifest,
+                        &saved,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                v.open_notice = None;
+                match result {
+                    Ok(receipt) => {
+                        let message = format!(
+                            "{}: {} (PID {}). {}",
+                            v.language.t("Slicer process started", "\u{05d4}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8} \u{05d4}\u{05d5}\u{05e4}\u{05e2}\u{05dc}"),
+                            receipt.slicer_id,
+                            receipt.process_id,
+                            v.language.t("Confirm editable import in the slicer.", "\u{05d9}\u{05e9} \u{05dc}\u{05d5}\u{05d5}\u{05d3}\u{05d0} \u{05d9}\u{05d1}\u{05d5}\u{05d0} \u{05e2}\u{05e8}\u{05d9}\u{05da} \u{05d1}\u{05e1}\u{05dc}\u{05d9}\u{05d9}\u{05e1}\u{05e8}.")
+                        );
+                        v.open_notice = Some((receipt.project, message));
+                    }
+                    Err(e) => v.dialog_error = Some(format!("{}: {}", e.code, e.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn discover_profiles(&mut self, cx: &mut Context<Self>) {
