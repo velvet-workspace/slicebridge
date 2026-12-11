@@ -1,0 +1,51 @@
+name: SliceCraft native Windows (experimental)
+
+on:
+  pull_request:
+    branches:
+      - feat/slicebridge-native-rebuild-windows-20261129
+    paths:
+      - 'rust/slicebridge-next/**'
+      - 'rust/3mf-probe/**'
+      - 'tests/fixtures/**'
+      - '.github/workflows/slicecraft-native-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    name: SliceCraft exact-head native Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact candidate (no release or installation)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify candidate identity
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_HEAD) { throw 'Candidate SHA mismatch' }
+      - name: Install matching Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test shared conversion engine and command registry
+        shell: pwsh
+        run: |
+          cargo +1.100.0 test --locked --manifest-path rust/3mf-probe/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.0 test --locked --workspace --manifest-path rust/slicebridge-next/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test and build native Windows UI
+        shell: pwsh
+        run: |
+          cargo +1.100.0 test --locked --lib --manifest-path rust/slicebridge-next/crates/native-ui/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.0 build --locked --bin slicecraft-native-ui --manifest-path rust/slicebridge-next/crates/native-ui/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -8,6 +8,10 @@ mod batch;
 pub use batch::{convert_batch_controlled, BatchControl};
 mod conversion;
 mod discovery;
+mod installed_open;
+mod installed_slicer;
+mod slicer_open;
+pub use installed_open::{launch_from_local_selection, OpenReceipt};
 mod intake;
 pub mod job_state;
 mod output_plan;
@@ -355,6 +359,20 @@ static REGISTRY: &[ToolSpec] = &[
         read_only: false,
         schema: schema::<conversion::QidiConvertInput>,
         run: conversion::convert_qidi,
+    },
+    ToolSpec {
+        id: "project_plan_installed",
+        summary: "Validate a source using freshly resolved supported installed OEM profiles (QIDI X-Plus 5 or Snapmaker U1); no writes",
+        read_only: true,
+        schema: schema::<conversion::QidiPlanInput>,
+        run: conversion::plan_installed,
+    },
+    ToolSpec {
+        id: "project_convert_installed",
+        summary: "Create a new editable 3MF directly from supported installed OEM profiles; no intermediate bundle, overwrite, slicing or printing",
+        read_only: false,
+        schema: schema::<conversion::QidiConvertInput>,
+        run: conversion::convert_installed,
     },
     ToolSpec {
         id: "project_convert_batch",

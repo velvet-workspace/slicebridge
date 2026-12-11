@@ -70,7 +70,14 @@ fn nozzle(machine: &Value, requested: f64) -> Check {
     let field = "machine.nozzle_diameter";
     let value = machine.get("nozzle_diameter");
     let diameter = match value {
-        Some(Value::Array(items)) if items.len() == 1 => as_nozzle(&items[0]),
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let first = as_nozzle(&items[0]);
+            first.filter(|diameter| {
+                items
+                    .iter()
+                    .all(|v| as_nozzle(v).is_some_and(|n| (n - diameter).abs() <= 1e-9))
+            })
+        }
         Some(v) if !v.is_array() => as_nozzle(v),
         _ => None,
     };
@@ -78,7 +85,7 @@ fn nozzle(machine: &Value, requested: f64) -> Check {
         None => check(
             field,
             Status::Unknown,
-            "No unambiguous single nozzle diameter declared",
+            "No unambiguous uniform nozzle diameter declared",
         ),
         Some(n) if (n - requested).abs() <= 1e-9 => check(
             field,

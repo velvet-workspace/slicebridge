@@ -141,3 +141,18 @@ fn installed_anycubic_selection_and_negative_cases() {
     println!("ANYCUBIC_DECLARATIONS_MATCH: {} vendor files unchanged; wrong process and nozzle rejected; conversion not validated",before.len());
     println!("{}", serde_json::to_string(&report).unwrap());
 }
+
+#[test]
+fn uniform_multi_tool_nozzle_declarations_are_unambiguous() {
+    let (mut m, p, f) = matching();
+    m["profile"]["nozzle_diameter"] = json!(["0.4", "0.4", "0.4", "0.4"]);
+    assert_eq!(
+        evaluate(&m, &p, &f, 0.4).unwrap().status,
+        Status::DeclaredMatch
+    );
+    assert_eq!(evaluate(&m, &p, &f, 0.6).unwrap().status, Status::Mismatch);
+    for invalid in [json!([]), json!(["0.4", "bad"]), json!(["0.4", "0.6"])] {
+        m["profile"]["nozzle_diameter"] = invalid;
+        assert_eq!(evaluate(&m, &p, &f, 0.4).unwrap().status, Status::Unknown);
+    }
+}

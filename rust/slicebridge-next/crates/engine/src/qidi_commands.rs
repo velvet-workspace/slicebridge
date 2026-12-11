@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QidiInput {
-    /// Installed X 5 Series manifest within the permitted read root.
+    /// Installed OEM manifest within the permitted read root.
     manifest: PathBuf,
     /// Exact OEM machine profile name.
     machine: String,
@@ -28,6 +28,21 @@ pub(super) fn assemble(ctx: &Context, value: Value) -> Result<Value, CommandErro
 /// registry command and the direct plan/convert path; the caller is never trusted
 /// with a resolved profile or receipt.
 pub(super) fn assemble_selection(ctx: &Context, input: QidiInput) -> Result<Value, CommandError> {
+    assemble_selection_impl(ctx, input, false)
+}
+
+pub(super) fn assemble_installed_selection(
+    ctx: &Context,
+    input: QidiInput,
+) -> Result<Value, CommandError> {
+    assemble_selection_impl(ctx, input, true)
+}
+
+fn assemble_selection_impl(
+    ctx: &Context,
+    input: QidiInput,
+    installed: bool,
+) -> Result<Value, CommandError> {
     if !["0.2", "0.4", "0.6", "0.8"].contains(&input.nozzle.as_str())
         || input.machine.trim().is_empty()
         || input.process.trim().is_empty()
@@ -55,8 +70,12 @@ pub(super) fn assemble_selection(ctx: &Context, input: QidiInput) -> Result<Valu
         .iter()
         .map(|name| resolve("filament", name))
         .collect::<Result<Vec<_>, _>>()?;
-    qidi_bundle::assemble(&machine, &process, &filaments, &input.nozzle)
-        .map_err(|e| error("bundle_assembly_failed", e))
+    let bundle = if installed {
+        qidi_bundle::assemble_installed(&machine, &process, &filaments, &input.nozzle)
+    } else {
+        qidi_bundle::assemble(&machine, &process, &filaments, &input.nozzle)
+    };
+    bundle.map_err(|e| error("bundle_assembly_failed", e))
 }
 
 #[cfg(test)]

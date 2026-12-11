@@ -4,8 +4,8 @@
 //! outputs are created as new files and never submitted to a printer.
 use crate::sanitize::strip_slice_cache_preserving_for_qidi;
 use crate::{
-    compose_project_settings, inspect_package, rewrite_model_settings, rewrite_slice_info_xml,
-    SliceInfoSlot, MAX_COMPRESSED_BYTES, MAX_MODEL_XML_BYTES,
+    compose_project_settings, inspect_package, rewrite_model_settings, SliceInfoSlot,
+    MAX_COMPRESSED_BYTES, MAX_MODEL_XML_BYTES,
 };
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -487,6 +487,7 @@ pub fn convert_archive_experimental(
     }
     let preserved = validated_preserved_keys(plan)?;
     let settings = compose_project_settings(plan)?;
+    let target_nozzle = crate::nozzle::from_raw(&settings["nozzle_diameter"])?;
     let native_profiles = settings
         .get("filament_settings_id")
         .and_then(Value::as_array)
@@ -534,6 +535,19 @@ pub fn convert_archive_experimental(
         )?;
     }
 
+    let mut plate_rebase = if crate::plate_layout::Rebase::applicable(&actual_source, &settings) {
+        match src.by_name("Metadata/model_settings.config") {
+            Ok(entry) => {
+                let xml = read_part(entry, "source plate layout")?;
+                crate::plate_layout::Rebase::new(&xml, &actual_source, &settings)?
+            }
+            Err(zip::result::ZipError::FileNotFound) => None,
+            Err(error) => return Err(format!("source plate layout: {error}")),
+        }
+    } else {
+        None
+    };
+
     let stage = Stage(fresh_stage_path(parent, "convert")?);
     let file = OpenOptions::new()
         .write(true)
@@ -555,10 +569,15 @@ pub fn convert_archive_experimental(
             let options = entry.options();
             dst.start_file(&name, options)
                 .map_err(|e| format!("3MF ZIP output {name}: {e}"))?;
-            crate::paint::rewrite_model_paint_stream(
+            crate::paint::rewrite_model_paint_stream_with_layout(
                 BufReader::new(entry.by_ref().take(MAX_MODEL_XML_BYTES + 1)),
                 &mut dst,
                 &paint_map,
+                if name == "3D/3dmodel.model" {
+                    plate_rebase.as_mut()
+                } else {
+                    None
+                },
             )?;
             continue;
         }
@@ -574,7 +593,13 @@ pub fn convert_archive_experimental(
             "Metadata/slice_info.config" => {
                 had_slice_info = true;
                 let bytes = read_part(entry.by_ref(), &name)?;
-                Some(rewrite_slice_info_xml(&bytes, &padded, &xml_map, model_id)?)
+                Some(crate::sliceinfo::rewrite_slice_info_xml_for_target(
+                    &bytes,
+                    &padded,
+                    &xml_map,
+                    model_id,
+                    target_nozzle,
+                )?)
             }
             _ => None,
         };
@@ -593,6 +618,9 @@ pub fn convert_archive_experimental(
         }
     }
 
+    if let Some(layout) = &plate_rebase {
+        layout.finish()?;
+    }
     if !had_settings {
         dst.start_file(
             "Metadata/project_settings.config",

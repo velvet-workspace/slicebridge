@@ -9,6 +9,7 @@ mod native_archive;
 mod native_plan;
 pub mod nozzle;
 mod paint;
+mod plate_layout;
 mod projectsettings;
 mod qidi_origin;
 mod sanitize;

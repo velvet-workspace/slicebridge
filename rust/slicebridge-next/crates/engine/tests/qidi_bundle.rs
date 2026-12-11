@@ -183,3 +183,96 @@ fn fresh_installed_profiles_convert_real_mixed_project_without_legacy_resolver()
         json!({"plan":planned["validation"],"readback":facts,"materials":["PLA","PETG","ABS"]})
     );
 }
+
+#[test]
+#[ignore = "requires real installed Snapmaker OEM manifest and retained MakerWorld source"]
+fn installed_u1_projection_converts_real_source_without_legacy_resolver() {
+    use std::fs;
+    let manifest = PathBuf::from(std::env::var_os("SLICECRAFT_U1_MANIFEST").unwrap());
+    let source = PathBuf::from(std::env::var_os("SLICECRAFT_REAL_SOURCE").unwrap());
+    let output = PathBuf::from(std::env::var_os("SLICECRAFT_U1_OUTPUT").unwrap());
+    assert!(output.is_dir());
+    let original = fs::read(&source).unwrap();
+    let ctx = Context::local();
+    let resolve = |category: &str, name: &str| {
+        call(
+            &ctx,
+            "profiles_resolve",
+            json!({"manifest":manifest,"category":category,"name":name}),
+        )
+        .unwrap()
+    };
+    let m = resolve("machine", "Snapmaker U1 (0.4 nozzle)");
+    let p = resolve("process", "0.20mm Standard @Snapmaker U1 (0.4 nozzle)");
+    let f = ["PLA", "PETG"]
+        .iter()
+        .map(|kind| resolve("filament", &format!("Generic {kind} @U1 0.4 nozzle")))
+        .collect::<Vec<_>>();
+    let mut vendor_files = std::collections::BTreeMap::new();
+    vendor_files.insert(manifest.clone(), fs::read(&manifest).unwrap());
+    for receipt in std::iter::once(&m)
+        .chain(std::iter::once(&p))
+        .chain(f.iter())
+    {
+        for entry in receipt["chain"].as_array().unwrap() {
+            let path = PathBuf::from(entry["path"].as_str().unwrap());
+            vendor_files.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    assert!(qidi_bundle::assemble(&m, &p, &f, "0.4").is_err());
+    assert!(qidi_bundle::assemble_installed(&m, &p, &f, "0.6").is_err());
+    let bundle = qidi_bundle::assemble_installed(&m, &p, &f, "0.4").unwrap();
+    assert_eq!(bundle["target"], "u1");
+    assert_eq!(
+        bundle["profile"]["project_settings"]["nozzle_diameter"],
+        json!(["0.4", "0.4", "0.4", "0.4"])
+    );
+    let bundle_path = output.join("installed-u1.json");
+    let dest = output.join("converted.3mf");
+    assert!(!bundle_path.exists() && !dest.exists());
+    fs::write(&bundle_path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+    let result = call(
+        &ctx,
+        "project_convert",
+        json!({"source":source,"bundle":bundle_path,"destination":dest}),
+    )
+    .unwrap();
+    let selection = json!({"manifest":manifest,"machine":"Snapmaker U1 (0.4 nozzle)","process":"0.20mm Standard @Snapmaker U1 (0.4 nozzle)","filaments":["Generic PLA @U1 0.4 nozzle","Generic PETG @U1 0.4 nozzle"],"nozzle":"0.4"});
+    let plan = call(
+        &ctx,
+        "project_plan_installed",
+        json!({"source":source,"selection":selection}),
+    )
+    .unwrap();
+    assert_eq!(plan["profile_source"], "fresh_installed_selection");
+    assert_eq!(
+        call(
+            &ctx,
+            "project_plan_qidi",
+            json!({"source":source,"selection":selection})
+        )
+        .unwrap_err()
+        .code,
+        "bundle_assembly_failed"
+    );
+    let direct = output.join("direct.3mf");
+    let direct_result = call(
+        &ctx,
+        "project_convert_installed",
+        json!({"source":source,"selection":selection,"destination":direct}),
+    )
+    .unwrap();
+    assert_eq!(direct_result["target"], "u1");
+    assert_eq!(fs::read(&direct).unwrap(), fs::read(&dest).unwrap());
+    let source_geometry = call(&ctx, "project_inspect", json!({"source":source})).unwrap();
+    let converted_geometry = call(&ctx, "project_inspect", json!({"source":dest})).unwrap();
+    assert_eq!(
+        source_geometry["triangles"],
+        converted_geometry["triangles"]
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    for (path, bytes) in &vendor_files {
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+    }
+    fs::write(output.join("engine-receipt.json"),serde_json::to_vec_pretty(&json!({"conversion":result,"source_geometry":source_geometry,"converted_geometry":converted_geometry,"source_unchanged":true,"vendor_files_unchanged":vendor_files.len()})).unwrap()).unwrap();
+}

@@ -75,6 +75,37 @@ pub fn assemble(
     {
         return Err("Expected an explicit QIDI X-Plus 5 machine profile".into());
     }
+    assemble_installed(machine, process, filaments, nozzle)
+}
+
+/// Shared Orca-family projection for exact, verified OEM models. The existing
+/// QIDI command keeps its original strict identity contract; integration may
+/// expose this generic entry through the shared registry.
+pub fn assemble_installed(
+    machine: &Value,
+    process: &Value,
+    filaments: &[Value],
+    nozzle: &str,
+) -> Result<Value, String> {
+    let (target, slicer, slicer_id, model) = match (
+        required_str(machine, "vendor")?,
+        machine["profile"]["printer_model"].as_str(),
+    ) {
+        ("X-5-Series", Some("X-Plus 5"))
+            if ["0.2", "0.4", "0.6", "0.8"].contains(&nozzle)
+                && required_str(machine, "name")? == format!("X-Plus 5 {nozzle} nozzle") =>
+        {
+            ("qidi", "QIDIStudio", "qidi-studio", "X-Plus 5")
+        }
+        ("Snapmaker", Some("Snapmaker U1"))
+            if nozzle == "0.4"
+                && required_str(machine, "name")? == "Snapmaker U1 (0.4 nozzle)"
+                && machine["profile"]["nozzle_diameter"] == json!(["0.4", "0.4", "0.4", "0.4"]) =>
+        {
+            ("u1", "Snapmaker Orca", "snapmaker-orca", "Snapmaker U1")
+        }
+        _ => return Err("Unsupported or inconsistent installed OEM machine identity".into()),
+    };
     if filaments.is_empty() || filaments.len() > 16 {
         return Err("Select 1..16 distinct material types".into());
     }
@@ -107,7 +138,7 @@ pub fn assemble(
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         });
-        if id.is_none() {
+        if target == "qidi" && id.is_none() {
             return Err(format!("Missing verified QIDI filament_id for {material}"));
         }
         if profiles.contains_key(material) {
@@ -132,7 +163,7 @@ pub fn assemble(
             project.insert(key.clone(), value.clone());
         }
     }
-    project.insert("printer_model".into(), json!("X-Plus 5"));
+    project.insert("printer_model".into(), json!(model));
     project.insert(
         "printer_settings_id".into(),
         json!(required_str(machine, "name")?),
@@ -144,15 +175,18 @@ pub fn assemble(
     project.insert("filament_settings_id".into(), json!([pla_name]));
     project.insert("filament_type".into(), json!(["PLA"]));
     // Source colors are owned by the conversion planner, not guessed here.
+    if target == "u1" {
+        project.insert("filament_colour".into(), json!(["#FFFFFF"]));
+    }
     let manifest = Path::new(required_str(machine, "manifest")?);
     let root = manifest
         .parent()
         .ok_or("Manifest lacks a parent directory")?;
     Ok(json!({
-        "target": "qidi", "slicer": "QIDIStudio", "slicer_id": "qidi-studio",
+        "target": target, "slicer": slicer, "slicer_id": slicer_id,
         "root": root, "nozzle": nozzle,
         "profile": {
-            "name": "qidi", "display_name": "X-Plus 5", "printer_model_id": "X-Plus 5",
+            "name": target, "display_name": model, "printer_model_id": model,
             // Existing converter's raw virtual-palette baseline, not physical tool count.
             "filament_slots": 4, "filament_profiles": profiles,
             "default_filament_profile": pla_name, "project_settings": project
