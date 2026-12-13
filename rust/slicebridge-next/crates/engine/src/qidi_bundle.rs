@@ -120,6 +120,18 @@ pub fn assemble_installed(
                 model,
             )
         }
+        ("Elegoo", Some("Elegoo Centauri Carbon 2"))
+            if nozzle == "0.4"
+                && required_str(machine, "name")? == "Elegoo Centauri Carbon 2 0.4 nozzle"
+                && machine["profile"]["nozzle_diameter"] == json!(["0.4"]) =>
+        {
+            (
+                "cc2",
+                "ElegooSlicer",
+                "elegoo-slicer",
+                "Elegoo Centauri Carbon 2",
+            )
+        }
         _ => return Err("Unsupported or inconsistent installed OEM machine identity".into()),
     };
     if filaments.is_empty() || filaments.len() > 16 {

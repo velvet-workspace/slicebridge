@@ -1,6 +1,6 @@
 //! Experimental 3MF cache stripping, independent from production Go conversion.
 //! Source is never written; the output is installed atomically without overwrite.
-use crate::qidi_origin::set_qidi_application_metadata;
+use crate::qidi_origin::{set_elegoo_cc2_application_metadata, set_qidi_application_metadata};
 use crate::{is_cache, safe_entry_name, verify_central_directory};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
@@ -46,16 +46,28 @@ pub fn strip_slice_cache_preserving(
     destination: impl AsRef<Path>,
     preserved: &[String],
 ) -> Result<usize, String> {
-    strip_slice_cache_preserving_for_qidi(source, destination, preserved, false)
+    strip_slice_cache_preserving_for_native(
+        source,
+        destination,
+        preserved,
+        NativeModelDialect::Preserve,
+    )
 }
 
-// Shared final ZIP stage for experimental native QIDI conversion. Existing
-// non-QIDI callers retain the original byte-for-byte cache cleanup behavior.
-pub(crate) fn strip_slice_cache_preserving_for_qidi(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeModelDialect {
+    Preserve,
+    Qidi,
+    ElegooCc2,
+}
+
+// Shared final ZIP stage; only explicitly verified target formats receive an
+// application compatibility marker. Other callers retain the existing behavior.
+pub(crate) fn strip_slice_cache_preserving_for_native(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     preserved: &[String],
-    qidi: bool,
+    dialect: NativeModelDialect,
 ) -> Result<usize, String> {
     let source = source.as_ref();
     let destination = destination.as_ref();
@@ -115,7 +127,7 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
     let cleanup = TemporaryOutput(tmp);
     let mut dst = ZipWriter::new(file);
     let mut removed = 0usize;
-    let mut marked_qidi_model = false;
+    let mut marked_native_model = false;
 
     for index in 0..src.len() {
         let mut entry = src.by_index(index).map_err(|e| e.to_string())?;
@@ -124,26 +136,30 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
             removed += 1;
             continue;
         }
-        if qidi && name == "3D/3dmodel.model" {
+        if dialect != NativeModelDialect::Preserve && name == "3D/3dmodel.model" {
             if entry.size() > 200 << 20 {
-                return Err("QIDI model XML exceeds 200 MiB".into());
+                return Err("Native model XML exceeds 200 MiB".into());
             }
             let mut data = Vec::new();
             entry
                 .by_ref()
                 .take((200 << 20) + 1)
                 .read_to_end(&mut data)
-                .map_err(|e| format!("QIDI model XML read: {e}"))?;
+                .map_err(|e| format!("Native model XML read: {e}"))?;
             if data.len() > 200 << 20 {
-                return Err("QIDI model XML exceeds 200 MiB".into());
+                return Err("Native model XML exceeds 200 MiB".into());
             }
-            let edited = set_qidi_application_metadata(&data)?;
+            let edited = match dialect {
+                NativeModelDialect::Qidi => set_qidi_application_metadata(&data)?,
+                NativeModelDialect::ElegooCc2 => set_elegoo_cc2_application_metadata(&data)?,
+                NativeModelDialect::Preserve => unreachable!("preserve skips marker rewrite"),
+            };
             let options = entry.options();
             dst.start_file(name, options)
-                .map_err(|e| format!("QIDI model ZIP output: {e}"))?;
+                .map_err(|e| format!("Native model ZIP output: {e}"))?;
             dst.write_all(&edited)
-                .map_err(|e| format!("QIDI model ZIP write: {e}"))?;
-            marked_qidi_model = true;
+                .map_err(|e| format!("Native model ZIP write: {e}"))?;
+            marked_native_model = true;
             continue;
         }
         if name == "Metadata/project_settings.config" && !preserved.is_empty() {
@@ -191,8 +207,8 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
             .map_err(|e| format!("ZIP raw copy: {e}"))?;
     }
 
-    if qidi && !marked_qidi_model {
-        return Err("QIDI conversion missing primary model for importer compatibility".into());
+    if dialect != NativeModelDialect::Preserve && !marked_native_model {
+        return Err("Native conversion missing primary model for importer compatibility".into());
     }
     let result = dst.finish().map_err(|e| format!("ZIP finalize: {e}"))?;
     result.sync_all().map_err(|e| format!("ZIP sync: {e}"))?;

@@ -1,5 +1,5 @@
 //! Resolves one explicit OEM profile through its `inherits` chain. Reads only the
-//! vendor JSON named by an installed manifest and bases beside it, and reports where
+//! vendor JSON named by an installed manifest and local or declared bases, and reports where
 //! each key came from. It judges neither printer compatibility nor conversion readiness.
 use super::{decode, error, profiles, CommandError, Context};
 use schemars::JsonSchema;
@@ -92,7 +92,14 @@ pub(super) fn resolve(ctx: &Context, input: Value) -> Result<Value, CommandError
     let leaf = vendor_file(ctx, &vendor_dir, &vendor_dir.join(&entry.sub_path))?;
     let flash_filament = matches!(input.category, Category::Filament)
         && catalog["vendor"].as_str() == Some("Flashforge");
-    let chain = inheritance_chain(ctx, &vendor_dir, leaf, flash_filament)?;
+    let chain = inheritance_chain(
+        ctx,
+        &vendor_dir,
+        leaf,
+        &listed,
+        input.category,
+        flash_filament,
+    )?;
     if chain
         .first()
         .and_then(|leaf| leaf.object.get("name"))
@@ -180,6 +187,8 @@ fn inheritance_chain(
     ctx: &Context,
     vendor_dir: &Path,
     leaf: PathBuf,
+    listed: &[Listed],
+    category: Category,
     flash_filament: bool,
 ) -> Result<Vec<Loaded>, CommandError> {
     let mut chain: Vec<Loaded> = Vec::new();
@@ -206,6 +215,30 @@ fn inheritance_chain(
             Some(base) => {
                 if let Some(manifest) = &shared_manifest {
                     path = shared_filament_base(ctx, manifest, &active_vendor, &base)?;
+                } else if let Some(entry) = listed.iter().find(|entry| entry.name == base) {
+                    // The validated manifest is the authority for explicitly named
+                    // profiles. Real OEMs place base presets in other subdirectories.
+                    let category_dir = match category {
+                        Category::Machine => "machine/",
+                        Category::Process => "process/",
+                        Category::Filament => "filament/",
+                    };
+                    if !entry.sub_path.starts_with(category_dir) {
+                        return Err(error(
+                            "profile_identity_mismatch",
+                            "Declared base is outside its profile category",
+                        ));
+                    }
+                    path = vendor_file(ctx, &active_vendor, &active_vendor.join(&entry.sub_path))?;
+                    let base_profile = load(&path)?;
+                    if base_profile.object.get("name").and_then(Value::as_str)
+                        != Some(base.as_str())
+                    {
+                        return Err(error(
+                            "profile_identity_mismatch",
+                            "Base name does not match its manifest entry",
+                        ));
+                    }
                 } else {
                     match base_profile(ctx, &active_vendor, &path, &base) {
                         Ok(local) => path = local,
@@ -652,6 +685,42 @@ mod tests {
             json!("filament/../../Flashforge/filament/leaf.json");
         fs::write(&library, entries.to_string()).unwrap();
         assert_eq!(code(resolve(&Context::local(), input)), "unsafe_name");
+    }
+
+    #[test]
+    fn declared_base_in_other_same_category_directory_is_resolved() {
+        let tree = Tree::new("manifest-nested");
+        let dir = tree.root.join("Vendor/process");
+        fs::create_dir_all(dir.join("Nested")).unwrap();
+        fs::write(
+            dir.join("Nested/leaf.json"),
+            r#"{"name":"Leaf","inherits":"Base","b":2}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("base.json"), r#"{"name":"Base","a":1,"b":1}"#).unwrap();
+        let manifest = tree.root.join("Vendor.json");
+        let mut catalog = json!({
+            "name":"Vendor","version":"1","machine_model_list":[],"machine_list":[],
+            "process_list":[{"name":"Leaf","sub_path":"process/Nested/leaf.json"},
+                {"name":"Base","sub_path":"process/base.json"}],"filament_list":[]
+        });
+        fs::write(&manifest, catalog.to_string()).unwrap();
+        let result = resolve_process(&Context::local(), &manifest, "Leaf").unwrap();
+        assert_eq!(result["profile"]["a"], 1);
+        assert_eq!(result["profile"]["b"], 2);
+        assert_eq!(result["chain"][1]["name"], "Base");
+        catalog["process_list"][1]["sub_path"] = json!("filament/base.json");
+        fs::write(&manifest, catalog.to_string()).unwrap();
+        assert_eq!(
+            code(resolve_process(&Context::local(), &manifest, "Leaf")),
+            "profile_identity_mismatch"
+        );
+        catalog["process_list"] = json!([{"name":"Leaf","sub_path":"process/Nested/leaf.json"}]);
+        fs::write(&manifest, catalog.to_string()).unwrap();
+        assert_eq!(
+            code(resolve_process(&Context::local(), &manifest, "Leaf")),
+            "missing_base"
+        );
     }
 
     #[test]
