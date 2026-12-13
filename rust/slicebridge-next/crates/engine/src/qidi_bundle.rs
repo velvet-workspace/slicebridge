@@ -104,6 +104,22 @@ pub fn assemble_installed(
         {
             ("u1", "Snapmaker Orca", "snapmaker-orca", "Snapmaker U1")
         }
+        ("Flashforge", Some(model @ ("Flashforge Creator 5" | "Flashforge Creator 5 Pro")))
+            if nozzle == "0.4"
+                && required_str(machine, "name")? == format!("{model} {nozzle} nozzle")
+                && machine["profile"]["nozzle_diameter"] == json!(["0.4", "0.4", "0.4", "0.4"]) =>
+        {
+            (
+                if model == "Flashforge Creator 5" {
+                    "c5"
+                } else {
+                    "c5p"
+                },
+                "Flash Studio Desktop",
+                "flash-studio",
+                model,
+            )
+        }
         _ => return Err("Unsupported or inconsistent installed OEM machine identity".into()),
     };
     if filaments.is_empty() || filaments.len() > 16 {

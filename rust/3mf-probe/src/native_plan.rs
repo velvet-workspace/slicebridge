@@ -183,7 +183,11 @@ fn source_supports(settings: &Map<String, Value>) -> bool {
 // target. Only an absent list or the known single "0" default is expanded;
 // complete or conflicting manufacturer flags are never guessed or remapped.
 // Only the installed Flash Studio owner may enable this OEM-specific fix.
-fn align_c5_support_flags(settings: &mut Map<String, Value>, count: usize) -> Result<(), String> {
+fn align_c5_support_flags(
+    settings: &mut Map<String, Value>,
+    source_count: usize,
+    count: usize,
+) -> Result<(), String> {
     if settings
         .get("nozzle_diameter")
         .and_then(Value::as_array)
@@ -199,8 +203,14 @@ fn align_c5_support_flags(settings: &mut Map<String, Value>, count: usize) -> Re
         if flags.len() == count {
             return Ok(());
         }
-        let known_default =
-            flags.len() == 1 && (flags[0].as_str() == Some("0") || flags[0].as_f64() == Some(0.0));
+        // The material mapper can supply one verified zero per actual source
+        // slot. Only pad that complete zero array (or the known single default)
+        // for unused virtual slots. Do not repair partial nonzero flags.
+        let known_default = (flags.len() == 1 || flags.len() == source_count)
+            && !flags.is_empty()
+            && flags
+                .iter()
+                .all(|flag| flag.as_str() == Some("0") || flag.as_f64() == Some(0.0));
         if !known_default {
             return Err(format!(
                 "Flashforge Creator 5 support flags mismatch {count} material slots"
@@ -370,8 +380,10 @@ pub fn build_native_conversion_plan(request: &Value) -> Result<Value, String> {
         bind_qidi_project_material_identity(settings, installed, slots)?;
     }
     let slicer = request["bundle"]["slicer"].as_str().unwrap_or_default();
-    if target == "c5" && (slicer == "Flash Studio" || slicer == "Flash Studio Desktop") {
-        align_c5_support_flags(settings, filament_count.max(4))?;
+    if matches!(target, "c5" | "c5p")
+        && (slicer == "Flash Studio" || slicer == "Flash Studio Desktop")
+    {
+        align_c5_support_flags(settings, filament_count, filament_count.max(4))?;
     }
     // Omission delegates *safe source process intent* selection to Rust.
     // Explicit preserved []/null suppresses automatic selection; an
@@ -783,6 +795,21 @@ mod tests {
             plan["profile"]["project_settings"]["filament_is_support"],
             json!(["0", "1", "0", "1"])
         );
+    }
+
+    #[test]
+    fn c5_pads_complete_source_zero_flags_only() {
+        let mut settings = json!({"nozzle_diameter":["0.4","0.4","0.4","0.4"],
+            "filament_is_support":["0","0"]})
+        .as_object()
+        .unwrap()
+        .clone();
+        align_c5_support_flags(&mut settings, 2, 4).unwrap();
+        assert_eq!(settings["filament_is_support"], json!(["0", "0", "0", "0"]));
+        settings.insert("filament_is_support".into(), json!(["0", "1"]));
+        assert!(align_c5_support_flags(&mut settings, 2, 4).is_err());
+        settings.insert("filament_is_support".into(), json!(["0", "0"]));
+        assert!(align_c5_support_flags(&mut settings, 3, 4).is_err());
     }
 
     #[test]

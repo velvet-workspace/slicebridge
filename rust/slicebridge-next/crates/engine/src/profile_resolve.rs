@@ -90,7 +90,9 @@ pub(super) fn resolve(ctx: &Context, input: Value) -> Result<Value, CommandError
 
     let vendor_dir = vendor_directory(&manifest)?;
     let leaf = vendor_file(ctx, &vendor_dir, &vendor_dir.join(&entry.sub_path))?;
-    let chain = inheritance_chain(ctx, &vendor_dir, leaf)?;
+    let flash_filament = matches!(input.category, Category::Filament)
+        && catalog["vendor"].as_str() == Some("Flashforge");
+    let chain = inheritance_chain(ctx, &vendor_dir, leaf, flash_filament)?;
     if chain
         .first()
         .and_then(|leaf| leaf.object.get("name"))
@@ -178,9 +180,12 @@ fn inheritance_chain(
     ctx: &Context,
     vendor_dir: &Path,
     leaf: PathBuf,
+    flash_filament: bool,
 ) -> Result<Vec<Loaded>, CommandError> {
     let mut chain: Vec<Loaded> = Vec::new();
     let mut path = leaf;
+    let mut active_vendor = vendor_dir.to_path_buf();
+    let mut shared_manifest: Option<PathBuf> = None;
     loop {
         if chain.iter().any(|loaded| loaded.path == path) {
             return Err(error(
@@ -198,10 +203,108 @@ fn inheritance_chain(
         let base = loaded.inherits.clone();
         chain.push(loaded);
         match base {
-            Some(base) => path = base_profile(ctx, vendor_dir, &path, &base)?,
+            Some(base) => {
+                if let Some(manifest) = &shared_manifest {
+                    path = shared_filament_base(ctx, manifest, &active_vendor, &base)?;
+                } else {
+                    match base_profile(ctx, &active_vendor, &path, &base) {
+                        Ok(local) => path = local,
+                        Err(err)
+                            if flash_filament
+                                && err.code == "missing_base"
+                                && base.ends_with(" @System") =>
+                        {
+                            let root = vendor_dir.parent().ok_or_else(|| {
+                                error("missing_base", "Missing installed profiles root")
+                            })?;
+                            let manifest = ctx.read_file(&root.join("OrcaFilamentLibrary.json"))?;
+                            if manifest.parent() != Some(root) {
+                                return Err(error(
+                                    "outside_vendor_dir",
+                                    "Shared manifest is outside the OEM profiles root",
+                                ));
+                            }
+                            active_vendor = vendor_directory(&manifest)?;
+                            path = shared_filament_base(ctx, &manifest, &active_vendor, &base)?;
+                            shared_manifest = Some(manifest);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             None => return Ok(chain),
         }
     }
+}
+
+// Flash Studio declares inherited system filaments in its sibling OrcaFilamentLibrary
+// manifest. The manifest has only a filament_list (not a printer/process catalog).
+// Resolve exact declared entries, including its base/ directory; never search other vendors.
+fn shared_filament_base(
+    ctx: &Context,
+    manifest: &Path,
+    directory: &Path,
+    name: &str,
+) -> Result<PathBuf, CommandError> {
+    if name.contains(['/', '\\', ':']) || name == "." || name == ".." {
+        return Err(error(
+            "unsafe_name",
+            "Shared inheritance must name a profile",
+        ));
+    }
+    let library = load(manifest)?;
+    if library.object.get("name").and_then(Value::as_str) != Some("OrcaFilamentLibrary")
+        || library
+            .object
+            .get("version")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err(error(
+            "invalid_catalog",
+            "Invalid installed shared filament library identity",
+        ));
+    }
+    let entries: Vec<Listed> = serde_json::from_value(
+        library
+            .object
+            .get("filament_list")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(|e| error("invalid_catalog", e.to_string()))?;
+    let matching: Vec<_> = entries.iter().filter(|entry| entry.name == name).collect();
+    let [entry] = matching.as_slice() else {
+        return Err(error(
+            if matching.is_empty() {
+                "missing_base"
+            } else {
+                "ambiguous_base"
+            },
+            format!("Expected exactly one shared filament entry {name:?}"),
+        ));
+    };
+    let relative = &entry.sub_path;
+    if !relative.starts_with("filament/")
+        || relative.contains(['\\', ':'])
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || !relative.ends_with(".json")
+    {
+        return Err(error("unsafe_name", "Invalid shared filament entry path"));
+    }
+    let path = vendor_file(ctx, directory, &directory.join(relative))?;
+    let loaded = load(&path)?;
+    if loaded.object.get("name").and_then(Value::as_str) != Some(name)
+        || loaded.object.get("type").and_then(Value::as_str) != Some("filament")
+    {
+        return Err(error(
+            "profile_identity_mismatch",
+            "Shared base identity does not match its manifest",
+        ));
+    }
+    Ok(path)
 }
 
 fn load(path: &Path) -> Result<Loaded, CommandError> {
@@ -489,6 +592,66 @@ mod tests {
         assert_eq!(names, ["Leaf", "Mid", "Root"]);
         assert_eq!(value["compatibility"], "not_evaluated");
         assert_eq!(value["conversion_readiness"], "not_validated");
+    }
+
+    #[test]
+    fn flashforge_inherits_exact_declared_system_filament_and_nested_base() {
+        let tree = Tree::new("flash-system");
+        let vendor = tree.root.join("Flashforge/filament");
+        let system = tree.root.join("OrcaFilamentLibrary/filament");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::create_dir_all(system.join("base")).unwrap();
+        let manifest = tree.root.join("Flashforge.json");
+        fs::write(
+            &manifest,
+            json!({
+                "name":"Flashforge","version":"1","machine_model_list":[],
+                "machine_list":[],"process_list":[],
+                "filament_list":[{"name":"PLA @FF C5","sub_path":"filament/leaf.json"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("leaf.json"),
+            json!({
+                "name":"PLA @FF C5","inherits":"PLA @System","speed":["20"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let library = tree.root.join("OrcaFilamentLibrary.json");
+        let mut entries = json!({"name":"OrcaFilamentLibrary","version":"1","filament_list":[
+            {"name":"PLA @System","sub_path":"filament/pla.json"},
+            {"name":"fdm_filament_pla","sub_path":"filament/base/pla.json"}
+        ]});
+        fs::write(&library, entries.to_string()).unwrap();
+        fs::write(
+            system.join("pla.json"),
+            json!({
+                "name":"PLA @System","type":"filament","inherits":"fdm_filament_pla","speed":["10"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            system.join("base/pla.json"),
+            json!({
+                "name":"fdm_filament_pla","type":"filament","filament_type":["PLA"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let input = json!({"manifest":manifest,"category":"filament","name":"PLA @FF C5"});
+        let value = resolve(&Context::local(), input.clone()).unwrap();
+        assert_eq!(value["profile"]["speed"], json!(["20"]));
+        assert_eq!(value["profile"]["filament_type"], json!(["PLA"]));
+        assert_eq!(value["key_origin"]["filament_type"], 2);
+        assert_eq!(value["chain"][2]["name"], "fdm_filament_pla");
+        entries["filament_list"][1]["sub_path"] =
+            json!("filament/../../Flashforge/filament/leaf.json");
+        fs::write(&library, entries.to_string()).unwrap();
+        assert_eq!(code(resolve(&Context::local(), input)), "unsafe_name");
     }
 
     #[test]
