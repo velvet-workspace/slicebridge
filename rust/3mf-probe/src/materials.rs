@@ -5,8 +5,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_VIRTUAL_FILAMENTS: usize = 64;
-const HARDWARE_OWNED_KEYS: [&str; 3] = [
+const HARDWARE_OWNED_KEYS: [&str; 5] = [
     "nozzle_diameter",
+    "nozzle_volume_type",
+    "default_nozzle_volume_type",
     "extruder_offset",
     "machine_max_acceleration_extruding",
 ];
