@@ -5,8 +5,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_VIRTUAL_FILAMENTS: usize = 64;
-const HARDWARE_OWNED_KEYS: [&str; 3] = [
+const HARDWARE_OWNED_KEYS: [&str; 5] = [
     "nozzle_diameter",
+    "nozzle_volume_type",
+    "default_nozzle_volume_type",
     "extruder_offset",
     "machine_max_acceleration_extruding",
 ];
@@ -267,6 +269,7 @@ fn target_identity(target: &str) -> Option<(&'static str, &'static [f64])> {
     match target {
         "u1" => Some(("Snapmaker U1", &[0.2, 0.4, 0.6, 0.8])),
         "c5" => Some(("Flashforge Creator 5", &[0.25, 0.4, 0.6, 0.8])),
+        "c5p" => Some(("Flashforge Creator 5 Pro", &[0.4])),
         "cc2" => Some(("Elegoo Centauri Carbon 2", &[0.2, 0.4, 0.6, 0.8])),
         "qidi" => Some(("X-Plus 5", &[0.2, 0.4, 0.6, 0.8])),
         _ => None,

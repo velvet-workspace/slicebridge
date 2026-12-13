@@ -170,6 +170,60 @@ fn membership(
     }
 }
 
+// Evaluate the exact installed Flash Studio condition seen on the Creator 5
+// and Creator 5 Pro system material leaves. Unknown expressions still fail closed.
+// A true condition does not replace explicit printer membership.
+fn filament_printer_membership(
+    vendor: &str,
+    machine_name: &str,
+    machine: &Value,
+    filament: &Value,
+) -> Check {
+    const CONDITION: &str = r#"not ((printer_model == "Flashforge Creator 5" or printer_model == "Flashforge Creator 5 Pro") and printer_variant == "0.25")"#;
+    if vendor == "Flashforge"
+        && filament["compatible_printers_condition"].as_str() == Some(CONDITION)
+        && matches!(
+            machine["printer_model"].as_str(),
+            Some("Flashforge Creator 5" | "Flashforge Creator 5 Pro")
+        )
+    {
+        match machine["printer_variant"].as_str() {
+            Some("0.25") => {
+                return check(
+                    "filament.compatible_printers",
+                    Status::Mismatch,
+                    "Installed Flash Studio condition excludes Creator 5 / 5 Pro 0.25 mm",
+                )
+            }
+            Some("0.4") => {
+                let mut resolved = filament.clone();
+                resolved["compatible_printers_condition"] = Value::String(String::new());
+                let mut result = membership(
+                    &resolved,
+                    "filament.compatible_printers",
+                    "compatible_printers",
+                    "compatible_printers_condition",
+                    machine_name,
+                    false,
+                );
+                result
+                    .evidence
+                    .push_str("; installed condition permits 0.4 mm");
+                return result;
+            }
+            _ => {}
+        }
+    }
+    membership(
+        filament,
+        "filament.compatible_printers",
+        "compatible_printers",
+        "compatible_printers_condition",
+        machine_name,
+        false,
+    )
+}
+
 /// Use only fresh resolver receipts produced by the engine in a trusted Context.
 /// Do not treat user-supplied JSON as proof of vendor provenance.
 pub fn evaluate(
@@ -202,13 +256,11 @@ pub fn evaluate(
             machine_name,
             false,
         ),
-        membership(
-            filament_profile,
-            "filament.compatible_printers",
-            "compatible_printers",
-            "compatible_printers_condition",
+        filament_printer_membership(
+            required_str(machine, "vendor")?,
             machine_name,
-            false,
+            machine_profile,
+            filament_profile,
         ),
         membership(
             filament_profile,
@@ -231,4 +283,29 @@ pub fn evaluate(
         checks,
         conversion_readiness: "not_validated",
     })
+}
+
+#[cfg(test)]
+mod flash_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exact_flash_condition_requires_explicit_membership_and_matching_variant() {
+        let name = "Flashforge Creator 5 0.4 nozzle";
+        let mut machine = json!({"printer_model":"Flashforge Creator 5","printer_variant":"0.4"});
+        let mut filament = json!({"compatible_printers":[name],
+            "compatible_printers_condition":r#"not ((printer_model == "Flashforge Creator 5" or printer_model == "Flashforge Creator 5 Pro") and printer_variant == "0.25")"#});
+        let evaluate =
+            |m: &Value, f: &Value| filament_printer_membership("Flashforge", name, m, f).status;
+        assert_eq!(evaluate(&machine, &filament), Status::DeclaredMatch);
+        machine["printer_variant"] = json!("0.25");
+        assert_eq!(evaluate(&machine, &filament), Status::Mismatch);
+        machine["printer_variant"] = json!("0.4");
+        filament["compatible_printers"] = json!(["different"]);
+        assert_eq!(evaluate(&machine, &filament), Status::Mismatch);
+        filament["compatible_printers"] = json!([name]);
+        filament["compatible_printers_condition"] = json!("unrecognized condition");
+        assert_eq!(evaluate(&machine, &filament), Status::Unknown);
+    }
 }

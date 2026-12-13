@@ -3,6 +3,7 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+#[cfg(test)]
 const QIDI_APPLICATION: &[u8] = b"<metadata name=\"Application\">QIDIStudio-01.09.03.51</metadata>";
 
 // Some native importers require the core model tags in the default
@@ -82,7 +83,31 @@ fn default_core_namespace(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub(crate) fn set_qidi_application_metadata(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let normalized = default_core_namespace(raw)?;
+    set_application_metadata(raw, "QIDIStudio-01.09.03.51", true)
+}
+
+// This is a format compatibility marker, not a claim that ElegooSlicer
+// authored the file. v1.5.3.5's importer checks the first version number
+// in an ElegooSlicer-prefixed Application tag. Exact native export and
+// strict re-open tests established this CC2 dialect.
+pub(crate) fn set_elegoo_cc2_application_metadata(raw: &[u8]) -> Result<Vec<u8>, String> {
+    set_application_metadata(
+        raw,
+        "ElegooSlicer-1.5.3.5-compatible (SliceCraft conversion)",
+        false,
+    )
+}
+
+fn set_application_metadata(
+    raw: &[u8],
+    application: &str,
+    normalize_qidi: bool,
+) -> Result<Vec<u8>, String> {
+    let normalized = if normalize_qidi {
+        default_core_namespace(raw)?
+    } else {
+        None
+    };
     let raw = normalized.as_deref().unwrap_or(raw);
     let mut metadata_name = "metadata".to_owned();
     let mut reader = Reader::from_reader(raw);
@@ -166,14 +191,16 @@ pub(crate) fn set_qidi_application_metadata(raw: &[u8]) -> Result<Vec<u8>, Strin
         (None, None) => (root_end, root_end),
         _ => return Err("incomplete 3MF Application metadata".into()),
     };
-    let mut result = Vec::with_capacity(raw.len() + QIDI_APPLICATION.len());
+    let mut result = Vec::with_capacity(raw.len() + application.len() + 40);
     result.extend_from_slice(&raw[..from]);
     if from == to {
         result.extend_from_slice(b"\n  ");
     }
     result.extend_from_slice(b"<");
     result.extend_from_slice(metadata_name.as_bytes());
-    result.extend_from_slice(b" name=\"Application\">QIDIStudio-01.09.03.51</");
+    result.extend_from_slice(b" name=\"Application\">");
+    result.extend_from_slice(application.as_bytes());
+    result.extend_from_slice(b"</");
     result.extend_from_slice(metadata_name.as_bytes());
     result.extend_from_slice(b">");
     result.extend_from_slice(&raw[to..]);
@@ -205,6 +232,19 @@ mod tests {
             .any(|w| w == b"BambuStudio"));
         assert_eq!(set_qidi_application_metadata(&changed).unwrap(), changed);
         assert!(set_qidi_application_metadata(b"<model><metadata name='Application'>A</metadata><metadata name='Application'>B</metadata></model>").is_err());
+    }
+
+    #[test]
+    fn elegoo_cc2_marker_identifies_conversion_and_preserves_payload() {
+        let source = br#"<model xmlns="urn:3mf"><metadata name="Application">BambuStudio-01.10.01.50</metadata><metadata name="Designer">Artist</metadata><resources/><build/></model>"#;
+        let result = set_elegoo_cc2_application_metadata(source).unwrap();
+        let expected = br#"<model xmlns="urn:3mf"><metadata name="Application">ElegooSlicer-1.5.3.5-compatible (SliceCraft conversion)</metadata><metadata name="Designer">Artist</metadata><resources/><build/></model>"#;
+        assert_eq!(result, expected);
+        assert_eq!(
+            set_elegoo_cc2_application_metadata(&result).unwrap(),
+            result
+        );
+        assert!(set_elegoo_cc2_application_metadata(b"<model><metadata name='Application'>A</metadata><metadata name='Application'>B</metadata></model>").is_err());
     }
 
     #[test]

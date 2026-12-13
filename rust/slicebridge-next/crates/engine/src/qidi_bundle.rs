@@ -44,6 +44,8 @@ fn machine_owned(key: &str) -> bool {
     key.starts_with("machine_")
         || [
             "nozzle_diameter",
+            "nozzle_volume_type",
+            "default_nozzle_volume_type",
             "extruder_offset",
             "printer_variant",
             "printable_area",
@@ -54,6 +56,54 @@ fn machine_owned(key: &str) -> bool {
             "before_layer_change_gcode",
         ]
         .contains(&key)
+}
+
+// Flash Studio's installed 02.04.00.10 catalog omits these two values in
+// its Generic PLA Creator 5 leaves. The native config schema defines 40 C
+// for each, and isolated native save confirmed that exact value for both
+// models. Preserve explicit values (including PETG's 0 = unsupported).
+// Source: FlashForge/Orca-Flashforge c45cc8216c184574c36873314ae7ca67c7a1ad,
+// src/libslic3r/PrintConfig.cpp, textured_cool_plate_temp[_initial_layer].
+// Do not apply to other missing temperatures, materials or catalog versions.
+fn flash_creator_material_defaults(target: &str, receipt: &Value, preset: &mut Map<String, Value>) {
+    let expected = match target {
+        "c5" => "Generic PLA @FF C5",
+        "c5p" => "Generic PLA @FF C5P",
+        _ => return,
+    };
+    if receipt["vendor"] != "Flashforge"
+        || receipt["vendor_version"] != "02.04.00.10"
+        || receipt["name"] != expected
+        || receipt["profile"]["filament_type"] != json!(["PLA"])
+    {
+        return;
+    }
+    for key in [
+        "textured_cool_plate_temp",
+        "textured_cool_plate_temp_initial_layer",
+    ] {
+        preset
+            .entry(key.to_owned())
+            .or_insert_with(|| json!(["40"]));
+    }
+}
+
+// A project needs the actual volume type for each physical tool, not
+// merely the machine preset's default vector. Native --info on C5 showed
+// invalid enum reads when absent or singleton; the exact four OEM values
+// resolve that error. Never infer or pad unknown hardware types.
+fn flash_creator_nozzle_volume_types(
+    machine: &Map<String, Value>,
+    project: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let values = machine
+        .get("nozzle_volume_type")
+        .or_else(|| machine.get("default_nozzle_volume_type"))
+        .and_then(Value::as_array)
+        .filter(|values| values.len() == 4 && values.iter().all(|v| v.as_str() == Some("Standard")))
+        .ok_or("Flash Studio Creator 5 requires four explicit Standard nozzle volume types")?;
+    project.insert("nozzle_volume_type".into(), Value::Array(values.clone()));
+    Ok(())
 }
 
 /// Assemble only the native engine's established qidi/X-Plus 5 contract.
@@ -104,6 +154,34 @@ pub fn assemble_installed(
         {
             ("u1", "Snapmaker Orca", "snapmaker-orca", "Snapmaker U1")
         }
+        ("Flashforge", Some(model @ ("Flashforge Creator 5" | "Flashforge Creator 5 Pro")))
+            if nozzle == "0.4"
+                && required_str(machine, "name")? == format!("{model} {nozzle} nozzle")
+                && machine["profile"]["nozzle_diameter"] == json!(["0.4", "0.4", "0.4", "0.4"]) =>
+        {
+            (
+                if model == "Flashforge Creator 5" {
+                    "c5"
+                } else {
+                    "c5p"
+                },
+                "Flash Studio Desktop",
+                "flash-studio",
+                model,
+            )
+        }
+        ("Elegoo", Some("Elegoo Centauri Carbon 2"))
+            if nozzle == "0.4"
+                && required_str(machine, "name")? == "Elegoo Centauri Carbon 2 0.4 nozzle"
+                && machine["profile"]["nozzle_diameter"] == json!(["0.4"]) =>
+        {
+            (
+                "cc2",
+                "ElegooSlicer",
+                "elegoo-slicer",
+                "Elegoo Centauri Carbon 2",
+            )
+        }
         _ => return Err("Unsupported or inconsistent installed OEM machine identity".into()),
     };
     if filaments.is_empty() || filaments.len() > 16 {
@@ -145,7 +223,9 @@ pub fn assemble_installed(
             return Err(format!("More than one preset for material type {material}"));
         }
         profiles.insert(material.into(), json!(required_str(filament, "name")?));
-        materials.insert(material.into(), Value::Object(settings(filament)?));
+        let mut preset = settings(filament)?;
+        flash_creator_material_defaults(target, filament, &mut preset);
+        materials.insert(material.into(), Value::Object(preset));
     }
     let pla_name = profiles
         .get("PLA")
@@ -162,6 +242,9 @@ pub fn assemble_installed(
         if machine_owned(key) {
             project.insert(key.clone(), value.clone());
         }
+    }
+    if matches!(target, "c5" | "c5p") {
+        flash_creator_nozzle_volume_types(&machine_settings, &mut project)?;
     }
     project.insert("printer_model".into(), json!(model));
     project.insert(
@@ -193,4 +276,57 @@ pub fn assemble_installed(
         },
         "material_settings": materials
     }))
+}
+
+#[cfg(test)]
+mod flash_projection_tests {
+    use super::*;
+
+    #[test]
+    fn creator_uses_machine_volume_vector_and_never_guesses_hardware() {
+        let mut machine =
+            json!({"default_nozzle_volume_type":["Standard","Standard","Standard","Standard"]})
+                .as_object()
+                .unwrap()
+                .clone();
+        let mut project = Map::new();
+        flash_creator_nozzle_volume_types(&machine, &mut project).unwrap();
+        assert_eq!(
+            project["nozzle_volume_type"],
+            machine["default_nozzle_volume_type"]
+        );
+        machine.insert("nozzle_volume_type".into(), json!(["Standard"]));
+        assert!(flash_creator_nozzle_volume_types(&machine, &mut project).is_err());
+        machine.remove("nozzle_volume_type");
+        machine.remove("default_nozzle_volume_type");
+        assert!(flash_creator_nozzle_volume_types(&machine, &mut project).is_err());
+    }
+
+    #[test]
+    fn creator_fills_only_native_verified_missing_generic_pla_defaults() {
+        let mut receipt = json!({"vendor":"Flashforge","vendor_version":"02.04.00.10",
+            "name":"Generic PLA @FF C5","profile":{"filament_type":["PLA"]}});
+        let mut preset = json!({"textured_cool_plate_temp":["35"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        flash_creator_material_defaults("c5", &receipt, &mut preset);
+        assert_eq!(preset["textured_cool_plate_temp"], json!(["35"]));
+        assert_eq!(
+            preset["textured_cool_plate_temp_initial_layer"],
+            json!(["40"])
+        );
+        assert_eq!(preset.len(), 2);
+        receipt["vendor_version"] = json!("99");
+        let mut other = Map::new();
+        flash_creator_material_defaults("c5", &receipt, &mut other);
+        assert!(other.is_empty());
+        receipt["vendor_version"] = json!("02.04.00.10");
+        receipt["name"] = json!("Generic PETG @FF C5");
+        receipt["profile"]["filament_type"] = json!(["PETG"]);
+        other.insert("textured_cool_plate_temp".into(), json!(["0"]));
+        flash_creator_material_defaults("c5", &receipt, &mut other);
+        assert_eq!(other["textured_cool_plate_temp"], json!(["0"]));
+        assert_eq!(other.len(), 1);
+    }
 }
