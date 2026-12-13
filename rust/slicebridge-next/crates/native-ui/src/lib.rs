@@ -124,8 +124,35 @@ impl InstalledSelection {
                 false,
             ),
             "Snapmaker" if machine == "Snapmaker U1 (0.4 nozzle)" => ("0.4", true),
+            "Elegoo" if machine == "Elegoo Centauri Carbon 2 0.4 nozzle" => ("0.4", true),
+            "Flashforge"
+                if matches!(
+                    machine,
+                    "Flashforge Creator 5 0.4 nozzle" | "Flashforge Creator 5 Pro 0.4 nozzle"
+                ) =>
+            {
+                ("0.4", true)
+            }
             _ => return None,
         };
+        // Installed Flash Studio 02.04.00.10 declares Adventurer defaults on
+        // these Creator machines. Keep the literal defaults visible in the UI,
+        // but start the editable selection with the exact Creator presets
+        // independently accepted by the shared engine. Catalog membership is
+        // checked when the user confirms; the engine re-resolves each choice.
+        if defaults["vendor"] == "Flashforge" && defaults["vendor_version"] == "02.04.00.10" {
+            let material = match machine {
+                "Flashforge Creator 5 0.4 nozzle" => "Generic PLA @FF C5",
+                "Flashforge Creator 5 Pro 0.4 nozzle" => "Generic PLA @FF C5P",
+                _ => return None,
+            };
+            return Some(Self {
+                generic,
+                args: json!({"manifest":defaults["manifest"].as_str()?,
+                    "machine":machine,"process":"0.20mm Standard @FF C5",
+                    "filaments":[material],"nozzle":nozzle}),
+            });
+        }
         if defaults["process"]["status"] != "resolved" {
             return None;
         }
@@ -958,5 +985,105 @@ mod snapmaker_installed_selection_tests {
             }
         }
         assert_eq!(std::fs::read(source).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod verified_target_selection_tests {
+    use super::*;
+
+    #[test]
+    fn new_targets_use_the_same_installed_command_path() {
+        let mut defaults = json!({
+            "vendor":"Flashforge","vendor_version":"02.04.00.10",
+            "machine":"Flashforge Creator 5 0.4 nozzle","manifest":"Flashforge.json",
+            "process":{"status":"resolved","name":"Adventurer default"},
+            "filaments":{"slots":[{"status":"resolved","name":"Adventurer PLA"}]}
+        });
+        for (machine, material) in [
+            ("Flashforge Creator 5 0.4 nozzle", "Generic PLA @FF C5"),
+            ("Flashforge Creator 5 Pro 0.4 nozzle", "Generic PLA @FF C5P"),
+        ] {
+            defaults["machine"] = json!(machine);
+            let selection = InstalledSelection::from_defaults(&defaults).unwrap();
+            assert!(selection.generic);
+            assert_eq!(selection.process_name(), "0.20mm Standard @FF C5");
+            assert_eq!(selection.material_names(), vec![material.to_owned()]);
+            assert_eq!(defaults["process"]["name"], "Adventurer default");
+        }
+        defaults["machine"] = json!("Flashforge Creator 5 Pro 0.6 nozzle");
+        assert!(InstalledSelection::from_defaults(&defaults).is_none());
+        let defaults = json!({
+            "vendor":"Elegoo","machine":"Elegoo Centauri Carbon 2 0.4 nozzle","manifest":"Elegoo.json",
+            "process":{"status":"resolved","name":"0.20mm Standard @Elegoo CC2 0.4 nozzle"},
+            "filaments":{"slots":[{"status":"resolved","name":"Elegoo PLA @ECC2"}]}
+        });
+        let selection = InstalledSelection::from_defaults(&defaults).unwrap();
+        assert!(selection.generic);
+        assert_eq!(
+            selection.material_names(),
+            vec!["Elegoo PLA @ECC2".to_owned()]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires exact installed Flash Studio and ElegooSlicer profiles and retained real source"]
+    fn real_new_target_ui_requests_plan_convert_and_readback() {
+        let source = PathBuf::from(std::env::var_os("SLICECRAFT_REAL_SOURCE").unwrap());
+        let root = PathBuf::from(std::env::var_os("SLICECRAFT_NEW_TARGET_OUTPUT").unwrap());
+        let flash = PathBuf::from(std::env::var_os("SLICECRAFT_FLASH_MANIFEST").unwrap());
+        let elegoo = PathBuf::from(std::env::var_os("SLICECRAFT_ELEGOO_MANIFEST").unwrap());
+        let before = std::fs::read(&source).unwrap();
+        for (manifest, machine, target, petg) in [
+            (
+                &flash,
+                "Flashforge Creator 5 0.4 nozzle",
+                "c5",
+                "Generic PETG @FF C5",
+            ),
+            (
+                &flash,
+                "Flashforge Creator 5 Pro 0.4 nozzle",
+                "c5p",
+                "Generic PETG @FF C5P",
+            ),
+            (
+                &elegoo,
+                "Elegoo Centauri Carbon 2 0.4 nozzle",
+                "cc2",
+                "Elegoo PETG @ECC2",
+            ),
+        ] {
+            let defaults = read_machine_defaults(manifest, machine).unwrap();
+            let catalog = read_installed_catalog(manifest).unwrap();
+            let selection = InstalledSelection::from_defaults(&defaults).unwrap();
+            let process = selection.process_name().to_owned();
+            let mut materials = selection.material_names();
+            materials.push(petg.to_owned());
+            let selection = selection
+                .with_catalog_process(&catalog, &process)
+                .unwrap()
+                .with_catalog_materials(&catalog, &materials)
+                .unwrap();
+            let mut w = Workspace::default();
+            w.select(Selection::Source, source.clone());
+            w.select_installed(selection);
+            let plan = w.request(Action::Plan).unwrap().execute().unwrap();
+            assert_eq!(plan["validation"]["target"], target);
+            let destination = root.join(format!("{target}-ui-state.3mf"));
+            w.select(Selection::Destination, destination.clone());
+            let result = w.request(Action::Convert).unwrap().execute().unwrap();
+            assert_eq!(result["target"], target);
+            assert_eq!(result["readback"]["triangles"], 56090);
+            assert_eq!(result["readback"]["slice_caches"], 0);
+            w.finish(Action::Convert, Ok(result));
+            assert!(w.saved_installed_target().is_some());
+            assert!(destination.is_file());
+            assert_eq!(std::fs::read(&source).unwrap(), before);
+            println!(
+                "accepted installed UI-state route {target}: {}",
+                destination.display()
+            );
+        }
     }
 }
