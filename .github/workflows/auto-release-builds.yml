@@ -11,7 +11,7 @@ on:
     types: [completed]
 
 permissions:
-  actions: read
+  actions: write  # Delete only digest-matched ZIPs after verified release publication
   contents: write
 
 concurrency:
@@ -35,4 +35,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ github.event.workflow_run.id }}
           BUILD_REPOSITORY: ${{ github.repository }}
-        run: python3 tools/publish_ci_artifacts.py --repo "$BUILD_REPOSITORY" --run-id "$BUILD_RUN_ID"
+        run: python3 tools/publish_ci_artifacts.py --repo "$BUILD_REPOSITORY" --run-id "$BUILD_RUN_ID" --prune-verified
