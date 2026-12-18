@@ -345,11 +345,47 @@ def append_evidence(
         raise RuntimeError("Release notes update readback failed")
 
 
+def prune_verified_artifacts(repo: str, tag: str, run: dict, artifacts: list[dict]) -> None:
+    """Only remove Actions ZIPs after exact release bytes and completed receipt exist."""
+    release = _release_by_tag(repo, tag)
+    if release is None:
+        raise RuntimeError("Cannot prune without release")
+    _validate_release(release, require_sha(run["head_sha"]))
+    marker = f"CI-run-{run['id']}-a{run.get('run_attempt') or 1}-manifest.json"
+    assets = {a["name"]: a for a in release.get("assets", [])}
+    if marker not in (release.get("body") or ""):
+        raise RuntimeError("Cannot prune without completed release notes")
+    def uploaded(name):
+        asset = assets.get(name, {})
+        return (asset.get("state") == "uploaded"
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "")
+                and int(asset.get("size") or 0) > 0)
+    if not all(uploaded(n) for n in (marker, marker + ".sha256")):
+        raise RuntimeError("Cannot prune without verified manifest assets")
+    candidates = []
+    for art in artifacts:
+        aid = int(art["id"])
+        name = f"CI-artifact-{aid}.zip"
+        digest = art.get("digest") or ""
+        if art.get("expired") or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise RuntimeError(f"Cannot prune artifact {aid}: missing live digest")
+        if not all(uploaded(n) for n in (name, name + ".sha256")):
+            raise RuntimeError(f"Cannot prune artifact {aid}: incomplete release assets")
+        if not verify_asset(assets[name], name, digest.removeprefix("sha256:"), int(art["size_in_bytes"])):
+            raise RuntimeError(f"Cannot prune artifact {aid}: mismatch")
+        candidates.append(aid)
+    # Validate the entire batch before the first deletion. Each artifact is immutable.
+    for aid in candidates:
+        exec_gh("api", "-X", "DELETE", f"repos/{repo}/actions/artifacts/{aid}")
+        print(f"PRUNED_VERIFIED_ACTIONS_ARTIFACT {aid}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--prune-verified", action="store_true", help="Prune only fully verified archived originals")
     args = parser.parse_args()
     run = github_json(f"repos/{args.repo}/actions/runs/{args.run_id}")
     if not eligible(run, args.repo):
@@ -369,6 +405,12 @@ def main() -> None:
         return
     release = find_release(args.repo, run, artifacts) or create_release(args.repo, run)
     tag = release["tag_name"]
+    marker = f"CI-run-{run['id']}-a{run.get('run_attempt') or 1}-manifest.json"
+    if args.prune_verified and marker in (release.get("body") or ""):
+        # A retry after partial pruning must not rebuild a different manifest.
+        prune_verified_artifacts(args.repo, tag, run, artifacts)
+        print(f"VERIFIED_RELEASE https://github.com/{args.repo}/releases/tag/{tag}")
+        return
     completed, unavailable = [], []
     for art in artifacts:
         if art.get("expired"):
@@ -383,6 +425,8 @@ def main() -> None:
     append_evidence(args.repo, tag, run, completed, unavailable, receipt)
     if unavailable:
         raise RuntimeError(f"Release {tag} has {len(unavailable)} unavailable artifact(s)")
+    if args.prune_verified:
+        prune_verified_artifacts(args.repo, tag, run, artifacts)
     print(f"VERIFIED_RELEASE https://github.com/{args.repo}/releases/tag/{tag}")
 
 

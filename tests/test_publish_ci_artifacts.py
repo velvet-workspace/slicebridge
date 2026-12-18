@@ -136,6 +136,30 @@ class TestCIReleaseArchive(unittest.TestCase):
                          "feature/test-malicious")
         self.assertEqual(module.safe_label("foo\nmalicious"), "foo-malicious")
 
+    def test_pruning_requires_complete_verified_release_and_checks_all_before_delete(self):
+        run = sample_run()
+        marker = f"CI-run-{run['id']}-a1-manifest.json"
+        digest = "sha256:" + "a" * 64
+        def asset(name, size=10):
+            return {"name": name, "size": size, "digest": digest, "state": "uploaded"}
+        release = {"target_commitish": SHA, "prerelease": True, "draft": False,
+                   "body": marker, "assets": [asset(marker), asset(marker+".sha256"),
+                   asset("CI-artifact-77.zip"), asset("CI-artifact-77.zip.sha256"),
+                   asset("CI-artifact-78.zip"), asset("CI-artifact-78.zip.sha256")]}
+        art = {"id": 77, "digest": digest, "size_in_bytes": 10, "expired": False}
+        with mock.patch.object(module, "_release_by_tag", return_value=release), \
+                mock.patch.object(module, "exec_gh") as delete:
+            with self.assertRaises(RuntimeError):
+                module.prune_verified_artifacts(REPO, "tag", run, [art, dict(art, id=78, digest="sha256:"+"b"*64)])
+            delete.assert_not_called()
+            module.prune_verified_artifacts(REPO, "tag", run, [art])
+            delete.assert_called_once_with("api", "-X", "DELETE", f"repos/{REPO}/actions/artifacts/77")
+        with mock.patch.object(module, "_release_by_tag", return_value=dict(release, body="")), \
+                mock.patch.object(module, "exec_gh") as delete:
+            with self.assertRaises(RuntimeError):
+                module.prune_verified_artifacts(REPO, "tag", run, [art])
+            delete.assert_not_called()
+
     def test_expired_artifacts_not_reported_as_archived(self):
         with mock.patch.object(module, "github_json",
                                side_effect=[sample_run(),
