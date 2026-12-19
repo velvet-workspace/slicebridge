@@ -2,6 +2,8 @@
 
 Owner decision (2026-11-15): every distributable internal SliceBridge build, including failed-QA or experimental builds, is archived in GitHub Releases. Release publication is authorized and is not production approval, permission to install, a merge to main, or permission to print.
 
+Owner decision (2026-12-19): distributable builds should go directly to experimental Releases, with exact source and asset digest readback, not be stored as Actions artifacts. The catalog main workflow is the first direct CI lane; read-only PR/feature workflows retain the verified-prune compatibility path until a direct trusted alternative is proven. No permission to publish private evidence, install, print, or mark a build stable is implied.
+
 ## Coverage
 
 The current artifact-producing distribution workflows are:
