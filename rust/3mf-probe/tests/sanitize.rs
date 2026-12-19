@@ -51,6 +51,7 @@ fn fixture() -> Fixture {
         ("Metadata/plate_1.gcode.md5", b"hash".as_slice()),
         ("Metadata/plate_2.json", b"{}".as_slice()),
         ("Metadata/plate_1.png", b"THUMBNAIL".as_slice()),
+        ("Metadata/model_settings.config", br#"<config><plate><metadata key="gcode_file" value="Metadata/plate_1.gcode"/><metadata key="filament_id" value="1"/></plate></config>"#.as_slice()),
         (
             "Metadata/project_settings.config",
             br#"{"printer_model":"Kobra 3"}"#.as_slice(),
@@ -75,7 +76,7 @@ fn removes_only_slicer_cache_and_keeps_all_other_payloads() {
     let original = fs::read(&f.input).unwrap();
     assert_eq!(strip_slice_cache(&f.input, &f.output).unwrap(), 3);
     let mut archive = ZipArchive::new(File::open(&f.output).unwrap()).unwrap();
-    assert_eq!(archive.len(), 5);
+    assert_eq!(archive.len(), 6);
     for cache in [
         "Metadata/plate_1.gcode",
         "Metadata/plate_1.gcode.md5",
@@ -88,6 +89,11 @@ fn removes_only_slicer_cache_and_keeps_all_other_payloads() {
         b"THUMBNAIL"
     );
     assert_eq!(read_part(&mut archive, "3D/3dmodel.model").unwrap(), MODEL);
+    let metadata =
+        String::from_utf8(read_part(&mut archive, "Metadata/model_settings.config").unwrap())
+            .unwrap();
+    assert!(metadata.contains(r#"key="gcode_file" value="""#));
+    assert!(metadata.contains(r#"key="filament_id" value="1""#));
     let types = String::from_utf8(read_part(&mut archive, "[Content_Types].xml").unwrap()).unwrap();
     let rels = String::from_utf8(read_part(&mut archive, "_rels/.rels").unwrap()).unwrap();
     assert!(!types.contains("plate_1.gcode"));

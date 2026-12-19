@@ -180,6 +180,25 @@ pub(crate) fn strip_slice_cache_preserving_for_native(
                 .map_err(|e| format!("ZIP write: {e}"))?;
             continue;
         }
+        if name == "Metadata/model_settings.config" && dialect != NativeModelDialect::Qidi {
+            let mut data = Vec::new();
+            entry
+                .by_ref()
+                .take(MAX_XML_BYTES + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| format!("model settings cache read: {e}"))?;
+            if data.len() as u64 > MAX_XML_BYTES {
+                return Err("model settings XML exceeds size limit".into());
+            }
+            if let Some(rewritten) = clear_plate_gcode_references(&data)? {
+                let options = entry.options();
+                dst.start_file(name, options)
+                    .map_err(|e| format!("ZIP output: {e}"))?;
+                dst.write_all(&rewritten)
+                    .map_err(|e| format!("ZIP write: {e}"))?;
+                continue;
+            }
+        }
         if name == "[Content_Types].xml" || name.ends_with(".rels") {
             let mut data = Vec::new();
             entry
@@ -269,6 +288,105 @@ fn mark_process_overrides(raw: &[u8], preserved: &[String]) -> Result<Vec<u8>, S
     );
     serde_json::to_vec_pretty(&config)
         .map_err(|e| format!("project settings JSON serialization: {e}"))
+}
+
+// OEM project metadata retains a gcode_file field even for unsliced plates.
+// Clear only direct plate metadata pointing to a recognized removed G-code
+// cache; do not alter object metadata, thumbnails, or unrelated file names.
+fn clear_plate_gcode_references(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    if !possible_cache_reference(raw) {
+        return Ok(None);
+    }
+    let mut reader = Reader::from_reader(raw);
+    let mut writer = Writer::new(Vec::new());
+    let mut stack: Vec<String> = Vec::new();
+    let mut changed = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| format!("model settings XML: {e}"))?;
+        let parent_is_plate = stack.last().is_some_and(|tag| tag == "plate");
+        let event = match event {
+            Event::Start(node) => {
+                stack.push(node.local_name().as_ref().to_owned());
+                if parent_is_plate {
+                    if let Some(edited) = clear_gcode_attribute(&node)? {
+                        changed = true;
+                        Event::Start(edited)
+                    } else {
+                        Event::Start(node)
+                    }
+                } else {
+                    Event::Start(node)
+                }
+            }
+            Event::Empty(node) if parent_is_plate => {
+                if let Some(edited) = clear_gcode_attribute(&node)? {
+                    changed = true;
+                    Event::Empty(edited)
+                } else {
+                    Event::Empty(node)
+                }
+            }
+            Event::End(node) => {
+                if stack.pop().is_none() {
+                    return Err("unbalanced model settings XML".into());
+                }
+                Event::End(node)
+            }
+            Event::Eof => break,
+            other => other,
+        };
+        writer
+            .write_event(event)
+            .map_err(|e| format!("model settings write: {e}"))?;
+    }
+    if !stack.is_empty() {
+        return Err("unbalanced model settings XML".into());
+    }
+    Ok(changed.then(|| writer.into_inner()))
+}
+
+fn clear_gcode_attribute(node: &BytesStart<'_>) -> Result<Option<BytesStart<'static>>, String> {
+    if node.local_name().as_ref() != "metadata" {
+        return Ok(None);
+    }
+    let attrs = node
+        .attributes()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("model settings attribute: {e}"))?;
+    let is_gcode = attrs
+        .iter()
+        .any(|a| a.key.as_ref() == "key" && a.value.as_ref() == "gcode_file");
+    if !is_gcode {
+        return Ok(None);
+    }
+    let mut clear = false;
+    for a in &attrs {
+        if a.key.as_ref() == "value" {
+            let v = a
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|e| format!("model settings value: {e}"))?;
+            let normalized = v.replace('\\', "/");
+            let path = normalized.strip_prefix("../").unwrap_or(&normalized);
+            let path = path.strip_prefix('/').unwrap_or(path);
+            clear = path.ends_with(".gcode")
+                && (is_cache(path)
+                    || (!path.contains('/') && is_cache(&format!("Metadata/{path}"))));
+        }
+    }
+    if !clear {
+        return Ok(None);
+    }
+    let mut edited = BytesStart::new(node.name().as_ref().to_owned());
+    for a in attrs {
+        if a.key.as_ref() == "value" {
+            edited.push_attribute(("value", ""));
+        } else {
+            edited.push_attribute(a);
+        }
+    }
+    Ok(Some(edited))
 }
 
 fn possible_cache_reference(raw: &[u8]) -> bool {
@@ -377,6 +495,21 @@ fn rewrite_cache_references(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn clears_only_direct_plate_gcode_cache_metadata() {
+        let raw = br#"<config><object><metadata key="gcode_file" value="Metadata/plate_1.gcode"/></object><plate><metadata key="gcode_file" value="Metadata/plate_1.gcode"/><metadata key="gcode_file" value="plate_2.gcode"></metadata><metadata key="thumbnail_file" value="Metadata/plate_1.png"/><metadata key="gcode_file" value="other.gcode"/><metadata key="filament_id" value="1"/></plate></config>"#;
+        let out = clear_plate_gcode_references(raw).unwrap().unwrap();
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(text.matches(r#"key="gcode_file" value="""#).count(), 2);
+        assert!(text.contains(
+            r#"<object><metadata key="gcode_file" value="Metadata/plate_1.gcode"/></object>"#
+        ));
+        assert!(text.contains("Metadata/plate_1.png"));
+        assert!(text.contains("other.gcode"));
+        assert!(text.contains(r#"key="filament_id" value="1""#));
+        assert!(clear_plate_gcode_references(&out).unwrap().is_none());
+    }
 
     #[test]
     fn recognizes_exact_cache_reference_targets() {
