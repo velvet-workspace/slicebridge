@@ -70,4 +70,4 @@ jobs:
           name: slicebridge-preflight-${{ github.run_id }}
           path: ${{ runner.temp }}/slicebridge-evidence/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3

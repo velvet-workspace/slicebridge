@@ -125,7 +125,7 @@ jobs:
           name: slicebridge-windows-single-exe
           path: native/build/bin/SliceBridge.exe
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
 
   macos-native:
     name: macOS native WebKit (Apple Silicon)
@@ -194,4 +194,4 @@ jobs:
         with:
           name: slicebridge-macos-apple-silicon-adhoc
           path: native/build/bin/SliceBridge-macOS-Apple-Silicon.zip
-          retention-days: 14
+          retention-days: 3

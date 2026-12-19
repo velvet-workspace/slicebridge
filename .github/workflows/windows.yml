@@ -76,4 +76,4 @@ jobs:
           name: 3mf-bridge-windows-portable
           path: dist/3MF-Bridge-Windows-portable.zip
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3

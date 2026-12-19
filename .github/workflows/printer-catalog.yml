@@ -42,6 +42,8 @@ jobs:
 
   package:
     name: Immutable metadata-only package
+    # Read-only compatibility path until direct trusted PR packaging is verified.
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     needs: registry
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -68,5 +70,42 @@ jobs:
             catalog/build-output/*.zip
             catalog/build-output/*.sha256
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
           compression-level: 6
+
+
+  package-direct:
+    name: Publish verified main catalog directly to experimental Release
+    if: github.repository == 'velvet-workspace/slicebridge' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.actor == 'nocturney'))
+    needs: registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout exact trusted main commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Generate verified metadata bundle without Actions storage
+        run: |
+          python catalog/tools/package.py --output "$RUNNER_TEMP/catalog-direct"
+          (cd "$RUNNER_TEMP/catalog-direct" && sha256sum --check *.sha256)
+      - name: Publish directly, verify hashes and record run provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          artifacts=()
+          for f in "$RUNNER_TEMP"/catalog-direct/*.zip "$RUNNER_TEMP"/catalog-direct/*.sha256; do
+            test -f "$f"
+            artifacts+=(--asset "$f")
+          done
+          python3 tools/publish_local_build.py --source-dir "$GITHUB_WORKSPACE"             "${artifacts[@]}" --platform linux --build-id "ci-catalog-$GITHUB_RUN_ID-a$GITHUB_RUN_ATTEMPT"             --build-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --builder GitHub-Actions --ci-main
