@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -84,9 +85,30 @@ def validate_files(asset_names: list[str]) -> list[Path]:
     return files
 
 
+def trusted_ci_main(repo: str, sha: str, env: dict) -> dict:
+    """Bind direct CI releases to the reviewed main event and immutable checkout."""
+    if (env.get("GITHUB_ACTIONS") != "true"
+            or env.get("GITHUB_REPOSITORY") != repo
+            or env.get("GITHUB_REF") != "refs/heads/main"
+            or env.get("GITHUB_SHA") != sha
+            or not (env.get("GITHUB_EVENT_NAME") == "push"
+                    or (env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                        and env.get("GITHUB_ACTOR") == "nocturney"))):
+        raise ValueError("Direct CI publication requires a trusted main event and exact checkout")
+    run_id = env.get("GITHUB_RUN_ID", "")
+    attempt = env.get("GITHUB_RUN_ATTEMPT", "")
+    if not re.fullmatch(r"[1-9][0-9]*", run_id) or not re.fullmatch(r"[1-9][0-9]*", attempt):
+        raise ValueError("Missing or invalid CI run identity")
+    return {"ci_run_id": int(run_id), "ci_run_attempt": int(attempt),
+            "ci_run_url": f"https://github.com/{repo}/actions/runs/{run_id}"}
+
+
 def publish(repo: str, build_id: str, build_at: str, builder: str, platform: str,
-            source: Path, paths: list[Path], dry_run: bool) -> str:
+            source: Path, paths: list[Path], dry_run: bool, ci_main: bool = False) -> str:
     provenance = source_provenance(repo, source)
+    ci_proof = trusted_ci_main(repo, provenance["source_commit_sha"], os.environ) if ci_main else {}
+    if ci_main:
+        provenance["source_branch"] = "main"
     tag = local_tag(build_id, provenance["source_commit_sha"])
     existing = ci._release_by_tag(repo, tag)
     if existing:
@@ -108,13 +130,15 @@ def publish(repo: str, build_id: str, build_at: str, builder: str, platform: str
         "qa_status": "not independently verified by the publishing tool",
         "ci_run_id": None,
         "artifacts": asset_proofs,
+        **ci_proof,
     }
     if dry_run:
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return tag
     if not existing:
         notes = (
-            "# SliceBridge locally built binary archive\n\n"
+            ("# SliceBridge direct CI build archive\n\n" if ci_main else "# SliceBridge locally built binary archive\n\n")
+            +
             "**EXPERIMENTAL PRE-RELEASE — NOT PRODUCTION APPROVED.**\n"
             f"- Source commit: \x60{provenance['source_commit_sha']}\x60\n"
             f"- Source branch: \x60{provenance['source_branch']}\x60\n"
@@ -126,6 +150,8 @@ def publish(repo: str, build_id: str, build_at: str, builder: str, platform: str
             "binary reproducibility, execution and OEM/printing safety NOT certified.\n"
             "- No installation, deployment or printing was performed.\n"
         )
+        if ci_main:
+            notes += f"- CI run: {ci_proof['ci_run_url']} (attempt {ci_proof['ci_run_attempt']}).\n"
         with tempfile.TemporaryDirectory(prefix="slicebridge-local-notes-") as temp:
             path = Path(temp) / "notes.md"
             path.write_text(notes, encoding="utf-8")
@@ -175,10 +201,11 @@ def main() -> None:
                         help="Actual build timestamp with UTC offset, e.g. 2026-11-15T08:00:00+02:00")
     parser.add_argument("--builder", required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--ci-main", action="store_true", help="Bind a trusted main CI event to the manifest")
     args = parser.parse_args()
     files = validate_files(args.asset)
     publish(args.repo, args.build_id, args.build_at, args.builder,
-            args.platform, args.source_dir, files, args.dry_run)
+            args.platform, args.source_dir, files, args.dry_run, args.ci_main)
 
 
 if __name__ == "__main__":

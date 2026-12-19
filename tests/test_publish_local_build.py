@@ -18,6 +18,23 @@ REPO = "velvet-workspace/slicebridge"
 
 
 class TestLocalBuildPublisher(unittest.TestCase):
+    def test_direct_ci_main_provenance(self):
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO,
+               "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA,
+               "GITHUB_EVENT_NAME": "push", "GITHUB_ACTOR": "nocturney",
+               "GITHUB_RUN_ID": "1234", "GITHUB_RUN_ATTEMPT": "2"}
+        self.assertEqual(module.trusted_ci_main(REPO, SHA, env)["ci_run_id"], 1234)
+        for key, value in (("GITHUB_REF", "refs/heads/feature"),
+                           ("GITHUB_SHA", "a" * 40),
+                           ("GITHUB_EVENT_NAME", "pull_request"),
+                           ("GITHUB_REPOSITORY", "other/repo"),
+                           ("GITHUB_RUN_ID", "0"), ("GITHUB_ACTIONS", "false")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                module.trusted_ci_main(REPO, SHA, dict(env, **{key: value}))
+        self.assertEqual(module.trusted_ci_main(REPO, SHA, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))["ci_run_attempt"], 2)
+        with self.assertRaises(ValueError):
+            module.trusted_ci_main(REPO, SHA, dict(env, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTOR="other"))
+
     def test_tag_and_timestamp(self):
         self.assertEqual(module.local_tag("mac-01", SHA),
                          "local-build-mac-01-9135136096b9")
