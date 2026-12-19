@@ -68,5 +68,5 @@ jobs:
             catalog/build-output/*.zip
             catalog/build-output/*.sha256
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
           compression-level: 6
