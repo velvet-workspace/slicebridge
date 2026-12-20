@@ -44,8 +44,33 @@ fn load(path: &Path) -> Result<Manifest, CommandError> {
         return Err(error("catalog_read", "Manifest exceeds 8 MiB"));
     }
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let catalog: Manifest =
+    let mut value: Value =
         serde_json::from_slice(bytes).map_err(|e| error("invalid_catalog", e.to_string()))?;
+    // Orca's shared filament library is a dependency, not a printer vendor.
+    // Only this exact identity permits a filament-only manifest.
+    if value["name"].as_str() == Some("OrcaFilamentLibrary") {
+        let object = value.as_object_mut().expect("named JSON object");
+        for key in ["machine_model_list", "machine_list", "process_list"] {
+            object.entry(key).or_insert_with(|| json!([]));
+        }
+    }
+    let catalog: Manifest =
+        serde_json::from_value(value).map_err(|e| error("invalid_catalog", e.to_string()))?;
+    if catalog.name == "OrcaFilamentLibrary"
+        && (!catalog.machine_model_list.is_empty()
+            || !catalog.machine_list.is_empty()
+            || !catalog.process_list.is_empty()
+            || catalog.filament_list.is_empty()
+            || catalog
+                .filament_list
+                .iter()
+                .any(|entry| !entry.sub_path.starts_with("filament/")))
+    {
+        return Err(error(
+            "invalid_catalog",
+            "Invalid shared filament library entries",
+        ));
+    }
     if catalog.name.trim().is_empty() || catalog.version.trim().is_empty() {
         return Err(error(
             "invalid_catalog",

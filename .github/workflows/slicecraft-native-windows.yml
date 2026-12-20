@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - feat/slicebridge-native-rebuild-windows-20261129
+      - feat/slicecraft-makerworld-product-20261209
     paths:
       - 'rust/slicebridge-next/**'
       - 'rust/3mf-probe/**'

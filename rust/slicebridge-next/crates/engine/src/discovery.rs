@@ -101,6 +101,7 @@ pub(super) fn discover(ctx: &Context, value: Value) -> Result<Value, CommandErro
                 continue;
             }
             let mut manifests = Vec::new();
+            let mut shared_filament_libraries = Vec::new();
             let files =
                 fs::read_dir(&profile_dir).map_err(|e| error("discovery_read", e.to_string()))?;
             let mut paths = BTreeSet::new();
@@ -123,6 +124,18 @@ pub(super) fn discover(ctx: &Context, value: Value) -> Result<Value, CommandErro
             for path in paths {
                 // Reuse the same manifest parser and automation boundary as profiles_catalog.
                 match profiles::catalog(ctx, json!({"manifest": path})) {
+                    Ok(catalog) if catalog["vendor"] == "OrcaFilamentLibrary" => {
+                        let directory = path.with_extension("");
+                        if directory_within(&directory, &profile_dir).is_some() {
+                            shared_filament_libraries.push(json!({
+                                "path": path, "directory": directory, "vendor": catalog["vendor"],
+                                "version": catalog["version"], "counts": catalog["counts"]
+                            }));
+                        } else {
+                            rejected.push(json!({"path": path, "code": "vendor_dir_missing",
+                                "message": "Shared filament library directory missing or outside profile root"}));
+                        }
+                    }
                     Ok(catalog) => manifests.push(json!({
                         "path": path, "vendor": catalog["vendor"], "version": catalog["version"],
                         "counts": catalog["counts"]
@@ -135,7 +148,8 @@ pub(super) fn discover(ctx: &Context, value: Value) -> Result<Value, CommandErro
             if !manifests.is_empty() {
                 installations.push(json!({
                     "installation_root": install, "profile_root": profile_dir,
-                    "manifests": manifests
+                    "manifests": manifests,
+                    "shared_filament_libraries": shared_filament_libraries
                 }));
             }
         }
@@ -197,6 +211,14 @@ mod tests {
         let good = r#"{"name":"Vendor","version":"1","machine_model_list":[],"machine_list":[],"process_list":[],"filament_list":[]}"#;
         fs::write(profiles.join("Vendor.json"), good).unwrap();
         fs::write(profiles.join("blacklist.json"), "{}").unwrap();
+        fs::create_dir_all(profiles.join("OrcaFilamentLibrary/filament")).unwrap();
+        fs::write(profiles.join("OrcaFilamentLibrary.json"),
+            r#"{"name":"OrcaFilamentLibrary","version":"1","filament_list":[{"name":"PLA","sub_path":"filament/pla.json"}]}"#).unwrap();
+        fs::write(
+            profiles.join("Incomplete.json"),
+            r#"{"name":"Incomplete","version":"1","filament_list":[]}"#,
+        )
+        .unwrap();
         fs::write(base.join("not_an_installation.json"), good).unwrap();
         let ctx = Context::confined(&base, &base).unwrap();
         let result = discover(&ctx, json!({})).unwrap();
@@ -214,7 +236,18 @@ mod tests {
             result["installations"][0]["manifests"][0]["vendor"],
             "Vendor"
         );
-        assert_eq!(result["rejected_manifests"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["installations"][0]["shared_filament_libraries"][0]["counts"]["materials"],
+            1
+        );
+        assert_eq!(
+            result["installations"][0]["shared_filament_libraries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(result["rejected_manifests"].as_array().unwrap().len(), 2);
         assert_eq!(denied.code, "outside_read_root");
     }
 }

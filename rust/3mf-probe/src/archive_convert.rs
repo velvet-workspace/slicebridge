@@ -2,7 +2,7 @@
 //! conversion components. This is not connected to the installed application.
 //! An explicit caller-provided target profile and mapping are mandatory;
 //! outputs are created as new files and never submitted to a printer.
-use crate::sanitize::strip_slice_cache_preserving_for_qidi;
+use crate::sanitize::{strip_slice_cache_preserving_for_native, NativeModelDialect};
 use crate::{
     compose_project_settings, inspect_package, rewrite_model_settings, SliceInfoSlot,
     MAX_COMPRESSED_BYTES, MAX_MODEL_XML_BYTES,
@@ -650,9 +650,18 @@ pub fn convert_archive_experimental(
     // Strip old G-code and references only after conversion, exactly as the
     // real Go engine does. This also atomically installs the final file and
     // refuses to overwrite an existing destination.
-    let qidi = model_id == "X-Plus 5"
-        && settings.get("printer_model").and_then(Value::as_str) == Some("X-Plus 5");
-    strip_slice_cache_preserving_for_qidi(&stage.0, destination, &preserved, qidi)
+    let target_model = settings.get("printer_model").and_then(Value::as_str);
+    let dialect = if model_id == "X-Plus 5" && target_model == Some("X-Plus 5") {
+        NativeModelDialect::Qidi
+    } else if model_id == "Elegoo Centauri Carbon 2"
+        && target_model == Some(model_id)
+        && profile.get("name").and_then(Value::as_str) == Some("cc2")
+    {
+        NativeModelDialect::ElegooCc2
+    } else {
+        NativeModelDialect::Preserve
+    };
+    strip_slice_cache_preserving_for_native(&stage.0, destination, &preserved, dialect)
 }
 
 #[cfg(test)]

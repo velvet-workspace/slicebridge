@@ -21,3 +21,6 @@ graphify-out/
 # Rust alpha local scratch build outputs (not release artifacts)
 /target/
 /target-core/
+
+# Nested Rust native UI workspace build outputs
+/rust/slicebridge-next/crates/native-ui/target/

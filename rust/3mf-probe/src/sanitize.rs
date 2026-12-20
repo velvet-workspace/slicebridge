@@ -1,6 +1,6 @@
 //! Experimental 3MF cache stripping, independent from production Go conversion.
 //! Source is never written; the output is installed atomically without overwrite.
-use crate::qidi_origin::set_qidi_application_metadata;
+use crate::qidi_origin::{set_elegoo_cc2_application_metadata, set_qidi_application_metadata};
 use crate::{is_cache, safe_entry_name, verify_central_directory};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
@@ -46,16 +46,28 @@ pub fn strip_slice_cache_preserving(
     destination: impl AsRef<Path>,
     preserved: &[String],
 ) -> Result<usize, String> {
-    strip_slice_cache_preserving_for_qidi(source, destination, preserved, false)
+    strip_slice_cache_preserving_for_native(
+        source,
+        destination,
+        preserved,
+        NativeModelDialect::Preserve,
+    )
 }
 
-// Shared final ZIP stage for experimental native QIDI conversion. Existing
-// non-QIDI callers retain the original byte-for-byte cache cleanup behavior.
-pub(crate) fn strip_slice_cache_preserving_for_qidi(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeModelDialect {
+    Preserve,
+    Qidi,
+    ElegooCc2,
+}
+
+// Shared final ZIP stage; only explicitly verified target formats receive an
+// application compatibility marker. Other callers retain the existing behavior.
+pub(crate) fn strip_slice_cache_preserving_for_native(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     preserved: &[String],
-    qidi: bool,
+    dialect: NativeModelDialect,
 ) -> Result<usize, String> {
     let source = source.as_ref();
     let destination = destination.as_ref();
@@ -115,7 +127,7 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
     let cleanup = TemporaryOutput(tmp);
     let mut dst = ZipWriter::new(file);
     let mut removed = 0usize;
-    let mut marked_qidi_model = false;
+    let mut marked_native_model = false;
 
     for index in 0..src.len() {
         let mut entry = src.by_index(index).map_err(|e| e.to_string())?;
@@ -124,26 +136,30 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
             removed += 1;
             continue;
         }
-        if qidi && name == "3D/3dmodel.model" {
+        if dialect != NativeModelDialect::Preserve && name == "3D/3dmodel.model" {
             if entry.size() > 200 << 20 {
-                return Err("QIDI model XML exceeds 200 MiB".into());
+                return Err("Native model XML exceeds 200 MiB".into());
             }
             let mut data = Vec::new();
             entry
                 .by_ref()
                 .take((200 << 20) + 1)
                 .read_to_end(&mut data)
-                .map_err(|e| format!("QIDI model XML read: {e}"))?;
+                .map_err(|e| format!("Native model XML read: {e}"))?;
             if data.len() > 200 << 20 {
-                return Err("QIDI model XML exceeds 200 MiB".into());
+                return Err("Native model XML exceeds 200 MiB".into());
             }
-            let edited = set_qidi_application_metadata(&data)?;
+            let edited = match dialect {
+                NativeModelDialect::Qidi => set_qidi_application_metadata(&data)?,
+                NativeModelDialect::ElegooCc2 => set_elegoo_cc2_application_metadata(&data)?,
+                NativeModelDialect::Preserve => unreachable!("preserve skips marker rewrite"),
+            };
             let options = entry.options();
             dst.start_file(name, options)
-                .map_err(|e| format!("QIDI model ZIP output: {e}"))?;
+                .map_err(|e| format!("Native model ZIP output: {e}"))?;
             dst.write_all(&edited)
-                .map_err(|e| format!("QIDI model ZIP write: {e}"))?;
-            marked_qidi_model = true;
+                .map_err(|e| format!("Native model ZIP write: {e}"))?;
+            marked_native_model = true;
             continue;
         }
         if name == "Metadata/project_settings.config" && !preserved.is_empty() {
@@ -163,6 +179,25 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
             dst.write_all(&modified)
                 .map_err(|e| format!("ZIP write: {e}"))?;
             continue;
+        }
+        if name == "Metadata/model_settings.config" && dialect != NativeModelDialect::Qidi {
+            let mut data = Vec::new();
+            entry
+                .by_ref()
+                .take(MAX_XML_BYTES + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| format!("model settings cache read: {e}"))?;
+            if data.len() as u64 > MAX_XML_BYTES {
+                return Err("model settings XML exceeds size limit".into());
+            }
+            if let Some(rewritten) = clear_plate_gcode_references(&data)? {
+                let options = entry.options();
+                dst.start_file(name, options)
+                    .map_err(|e| format!("ZIP output: {e}"))?;
+                dst.write_all(&rewritten)
+                    .map_err(|e| format!("ZIP write: {e}"))?;
+                continue;
+            }
         }
         if name == "[Content_Types].xml" || name.ends_with(".rels") {
             let mut data = Vec::new();
@@ -191,8 +226,8 @@ pub(crate) fn strip_slice_cache_preserving_for_qidi(
             .map_err(|e| format!("ZIP raw copy: {e}"))?;
     }
 
-    if qidi && !marked_qidi_model {
-        return Err("QIDI conversion missing primary model for importer compatibility".into());
+    if dialect != NativeModelDialect::Preserve && !marked_native_model {
+        return Err("Native conversion missing primary model for importer compatibility".into());
     }
     let result = dst.finish().map_err(|e| format!("ZIP finalize: {e}"))?;
     result.sync_all().map_err(|e| format!("ZIP sync: {e}"))?;
@@ -253,6 +288,105 @@ fn mark_process_overrides(raw: &[u8], preserved: &[String]) -> Result<Vec<u8>, S
     );
     serde_json::to_vec_pretty(&config)
         .map_err(|e| format!("project settings JSON serialization: {e}"))
+}
+
+// OEM project metadata retains a gcode_file field even for unsliced plates.
+// Clear only direct plate metadata pointing to a recognized removed G-code
+// cache; do not alter object metadata, thumbnails, or unrelated file names.
+fn clear_plate_gcode_references(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    if !possible_cache_reference(raw) {
+        return Ok(None);
+    }
+    let mut reader = Reader::from_reader(raw);
+    let mut writer = Writer::new(Vec::new());
+    let mut stack: Vec<String> = Vec::new();
+    let mut changed = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| format!("model settings XML: {e}"))?;
+        let parent_is_plate = stack.last().is_some_and(|tag| tag == "plate");
+        let event = match event {
+            Event::Start(node) => {
+                stack.push(node.local_name().as_ref().to_owned());
+                if parent_is_plate {
+                    if let Some(edited) = clear_gcode_attribute(&node)? {
+                        changed = true;
+                        Event::Start(edited)
+                    } else {
+                        Event::Start(node)
+                    }
+                } else {
+                    Event::Start(node)
+                }
+            }
+            Event::Empty(node) if parent_is_plate => {
+                if let Some(edited) = clear_gcode_attribute(&node)? {
+                    changed = true;
+                    Event::Empty(edited)
+                } else {
+                    Event::Empty(node)
+                }
+            }
+            Event::End(node) => {
+                if stack.pop().is_none() {
+                    return Err("unbalanced model settings XML".into());
+                }
+                Event::End(node)
+            }
+            Event::Eof => break,
+            other => other,
+        };
+        writer
+            .write_event(event)
+            .map_err(|e| format!("model settings write: {e}"))?;
+    }
+    if !stack.is_empty() {
+        return Err("unbalanced model settings XML".into());
+    }
+    Ok(changed.then(|| writer.into_inner()))
+}
+
+fn clear_gcode_attribute(node: &BytesStart<'_>) -> Result<Option<BytesStart<'static>>, String> {
+    if node.local_name().as_ref() != "metadata" {
+        return Ok(None);
+    }
+    let attrs = node
+        .attributes()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("model settings attribute: {e}"))?;
+    let is_gcode = attrs
+        .iter()
+        .any(|a| a.key.as_ref() == "key" && a.value.as_ref() == "gcode_file");
+    if !is_gcode {
+        return Ok(None);
+    }
+    let mut clear = false;
+    for a in &attrs {
+        if a.key.as_ref() == "value" {
+            let v = a
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|e| format!("model settings value: {e}"))?;
+            let normalized = v.replace('\\', "/");
+            let path = normalized.strip_prefix("../").unwrap_or(&normalized);
+            let path = path.strip_prefix('/').unwrap_or(path);
+            clear = path.ends_with(".gcode")
+                && (is_cache(path)
+                    || (!path.contains('/') && is_cache(&format!("Metadata/{path}"))));
+        }
+    }
+    if !clear {
+        return Ok(None);
+    }
+    let mut edited = BytesStart::new(node.name().as_ref().to_owned());
+    for a in attrs {
+        if a.key.as_ref() == "value" {
+            edited.push_attribute(("value", ""));
+        } else {
+            edited.push_attribute(a);
+        }
+    }
+    Ok(Some(edited))
 }
 
 fn possible_cache_reference(raw: &[u8]) -> bool {
@@ -361,6 +495,21 @@ fn rewrite_cache_references(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn clears_only_direct_plate_gcode_cache_metadata() {
+        let raw = br#"<config><object><metadata key="gcode_file" value="Metadata/plate_1.gcode"/></object><plate><metadata key="gcode_file" value="Metadata/plate_1.gcode"/><metadata key="gcode_file" value="plate_2.gcode"></metadata><metadata key="thumbnail_file" value="Metadata/plate_1.png"/><metadata key="gcode_file" value="other.gcode"/><metadata key="filament_id" value="1"/></plate></config>"#;
+        let out = clear_plate_gcode_references(raw).unwrap().unwrap();
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(text.matches(r#"key="gcode_file" value="""#).count(), 2);
+        assert!(text.contains(
+            r#"<object><metadata key="gcode_file" value="Metadata/plate_1.gcode"/></object>"#
+        ));
+        assert!(text.contains("Metadata/plate_1.png"));
+        assert!(text.contains("other.gcode"));
+        assert!(text.contains(r#"key="filament_id" value="1""#));
+        assert!(clear_plate_gcode_references(&out).unwrap().is_none());
+    }
 
     #[test]
     fn recognizes_exact_cache_reference_targets() {
