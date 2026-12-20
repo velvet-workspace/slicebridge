@@ -1,0 +1,17 @@
+[package]
+name = "slicecraft-native-ui"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+# Isolated candidate until the current integration owner adds this crate
+# to the existing shared workspace. No changes to parent workspace here.
+[workspace]
+
+[dependencies]
+gpui-kit = "=0.9.1"
+serde_json = "=1.0.154"
+slicebridge-next-engine = { path = "../engine" }
+
+[dev-dependencies]
+zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
