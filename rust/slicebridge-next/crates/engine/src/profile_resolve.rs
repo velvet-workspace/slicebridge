@@ -250,14 +250,34 @@ fn inheritance_chain(
                             let root = vendor_dir.parent().ok_or_else(|| {
                                 error("missing_base", "Missing installed profiles root")
                             })?;
-                            let manifest = ctx.read_file(&root.join("OrcaFilamentLibrary.json"))?;
+                            let manifest = ctx
+                                .read_file(&root.join("OrcaFilamentLibrary.json"))
+                                .map_err(|err| {
+                                    if err.code == "file" {
+                                        error(
+                                            "shared_filament_manifest_unavailable",
+                                            format!("OrcaFilamentLibrary.json required for {base:?}: {}", err.message),
+                                        )
+                                    } else {
+                                        err
+                                    }
+                                })?;
                             if manifest.parent() != Some(root) {
                                 return Err(error(
                                     "outside_vendor_dir",
                                     "Shared manifest is outside the OEM profiles root",
                                 ));
                             }
-                            active_vendor = vendor_directory(&manifest)?;
+                            active_vendor = vendor_directory(&manifest).map_err(|err| {
+                                if err.code == "vendor_dir_missing" {
+                                    error(
+                                        "shared_filament_directory_unavailable",
+                                        format!("OrcaFilamentLibrary directory required for {base:?}: {}", err.message),
+                                    )
+                                } else {
+                                    err
+                                }
+                            })?;
                             path = shared_filament_base(ctx, &manifest, &active_vendor, &base)?;
                             shared_manifest = Some(manifest);
                         }
@@ -327,7 +347,16 @@ fn shared_filament_base(
     {
         return Err(error("unsafe_name", "Invalid shared filament entry path"));
     }
-    let path = vendor_file(ctx, directory, &directory.join(relative))?;
+    let path = vendor_file(ctx, directory, &directory.join(relative)).map_err(|err| {
+        if err.code == "file" {
+            error(
+                "shared_filament_profile_unavailable",
+                format!("OrcaFilamentLibrary profile {name:?}: {}", err.message),
+            )
+        } else {
+            err
+        }
+    })?;
     let loaded = load(&path)?;
     if loaded.object.get("name").and_then(Value::as_str) != Some(name)
         || loaded.object.get("type").and_then(Value::as_str) != Some("filament")
@@ -681,6 +710,34 @@ mod tests {
         assert_eq!(value["profile"]["filament_type"], json!(["PLA"]));
         assert_eq!(value["key_origin"]["filament_type"], 2);
         assert_eq!(value["chain"][2]["name"], "fdm_filament_pla");
+        fs::remove_file(&library).unwrap();
+        assert_eq!(
+            code(resolve(&Context::local(), input.clone())),
+            "shared_filament_manifest_unavailable"
+        );
+        fs::write(&library, entries.to_string()).unwrap();
+        fs::rename(
+            tree.root.join("OrcaFilamentLibrary"),
+            tree.root.join("unavailable"),
+        )
+        .unwrap();
+        assert_eq!(
+            code(resolve(&Context::local(), input.clone())),
+            "shared_filament_directory_unavailable"
+        );
+        fs::rename(
+            tree.root.join("unavailable"),
+            tree.root.join("OrcaFilamentLibrary"),
+        )
+        .unwrap();
+        let base_path = system.join("base/pla.json");
+        let base_bytes = fs::read(&base_path).unwrap();
+        fs::remove_file(&base_path).unwrap();
+        assert_eq!(
+            code(resolve(&Context::local(), input.clone())),
+            "shared_filament_profile_unavailable"
+        );
+        fs::write(&base_path, base_bytes).unwrap();
         entries["filament_list"][1]["sub_path"] =
             json!("filament/../../Flashforge/filament/leaf.json");
         fs::write(&library, entries.to_string()).unwrap();
