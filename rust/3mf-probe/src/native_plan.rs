@@ -33,11 +33,7 @@ fn preserve_verified_bed(
                 .into(),
         );
     }
-    let keys = match bed.as_str() {
-        Some("Textured PEI Plate") => ["textured_plate_temp", "textured_plate_temp_initial_layer"],
-        Some("Cool Plate") => ["cool_plate_temp", "cool_plate_temp_initial_layer"],
-        _ => return Err("CC2: source build plate has no verified compatible OEM mapping".into()),
-    };
+    let keys = verified_cc2_bed_keys(bed)?;
     for key in keys {
         let compatible = settings
             .get(key)
@@ -58,6 +54,59 @@ fn preserve_verified_bed(
         }
     }
     settings.insert("curr_bed_type".into(), bed.clone());
+    Ok(())
+}
+
+fn verified_cc2_bed_keys(bed: &Value) -> Result<[&'static str; 2], String> {
+    match bed.as_str() {
+        Some("Textured PEI Plate") => {
+            Ok(["textured_plate_temp", "textured_plate_temp_initial_layer"])
+        }
+        Some("Cool Plate") => Ok(["cool_plate_temp", "cool_plate_temp_initial_layer"]),
+        _ => Err("CC2: source build plate has no verified compatible OEM mapping".into()),
+    }
+}
+
+// If every selected material omits a key, the mapper retains the flattened
+// profile's old value. This is not proof of support for those materials.
+fn verify_cc2_bed_material_leaves(
+    target: &str,
+    source: &Map<String, Value>,
+    slots: &Value,
+    materials: &Value,
+) -> Result<(), String> {
+    if target != "cc2" {
+        return Ok(());
+    }
+    let Some(bed) = source.get("curr_bed_type") else {
+        return Ok(());
+    };
+    let keys = verified_cc2_bed_keys(bed)?;
+    for (index, slot) in slots
+        .as_array()
+        .ok_or("CC2 source slots missing")?
+        .iter()
+        .enumerate()
+    {
+        let material = slot
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or("CC2 material type missing")?;
+        for key in keys {
+            if materials
+                .get(material)
+                .and_then(|preset| preset.get(key))
+                .and_then(Value::as_array)
+                .and_then(|values| values.first())
+                .is_none()
+            {
+                return Err(format!(
+                    "CC2: selected OEM material slot {} lacks verified {key}",
+                    index + 1
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -449,6 +498,12 @@ pub fn build_native_conversion_plan(request: &Value) -> Result<Value, String> {
         preserved_names(request)?
     };
     apply_preserved(settings, source_settings, &preserved)?;
+    verify_cc2_bed_material_leaves(
+        target,
+        source_settings,
+        &source["slots"],
+        &request["bundle"]["material_settings"],
+    )?;
     preserve_verified_bed(target, settings, source_settings, filament_count)?;
 
     Ok(json!({
@@ -506,6 +561,59 @@ mod tests {
         let before = settings.clone();
         preserve_verified_bed("c5", &mut settings, other.as_object().unwrap(), 2).unwrap();
         assert_eq!(before, settings);
+    }
+
+    #[test]
+    fn cc2_plan_requires_bed_values_from_every_selected_material_leaf() {
+        let mut request = bundle_request();
+        request["bundle"]["target"] = json!("cc2");
+        request["bundle"]["profile"]["name"] = json!("cc2");
+        request["bundle"]["profile"]["display_name"] = json!("Elegoo Centauri Carbon 2");
+        request["bundle"]["profile"]["printer_model_id"] = json!("Elegoo Centauri Carbon 2");
+        request["bundle"]["profile"]["project_settings"]["printer_model"] =
+            json!("Elegoo Centauri Carbon 2");
+        request["filaments"] = json!([
+            {"id":1,"color":"#000000","type":"PLA"},
+            {"id":2,"color":"#FFFFFF","type":"PETG"}
+        ]);
+        request["source_settings"]["curr_bed_type"] = json!("Textured PEI Plate");
+        let settings = request["bundle"]["profile"]["project_settings"]
+            .as_object_mut()
+            .unwrap();
+        settings.insert("support_multi_bed_types".into(), json!("1"));
+        settings.insert("default_bed_type".into(), json!("4"));
+        settings.insert("textured_plate_temp".into(), json!(["60", "70"]));
+        settings.insert(
+            "textured_plate_temp_initial_layer".into(),
+            json!(["60", "70"]),
+        );
+        assert!(
+            build_native_conversion_plan(&request).is_err(),
+            "positive flattened profile values cannot prove absent material leaves"
+        );
+        for (material, temp) in [("PLA", "60"), ("PETG", "70")] {
+            for key in ["textured_plate_temp", "textured_plate_temp_initial_layer"] {
+                request["bundle"]["material_settings"][material][key] = json!([temp]);
+            }
+        }
+        let plan = build_native_conversion_plan(&request).unwrap();
+        assert_eq!(
+            plan["profile"]["project_settings"]["curr_bed_type"],
+            "Textured PEI Plate"
+        );
+        assert_eq!(
+            plan["profile"]["project_settings"]["textured_plate_temp"],
+            json!(["60", "70"])
+        );
+        request["bundle"]["material_settings"]["PETG"]
+            .as_object_mut()
+            .unwrap()
+            .remove("textured_plate_temp");
+        assert!(build_native_conversion_plan(&request).is_err());
+        request["bundle"]["material_settings"]["PETG"]["textured_plate_temp"] = json!(["70"]);
+        request["bundle"]["material_settings"]["PETG"]["textured_plate_temp_initial_layer"] =
+            json!(["0"]);
+        assert!(build_native_conversion_plan(&request).is_err());
     }
 
     fn bundle_request() -> Value {
