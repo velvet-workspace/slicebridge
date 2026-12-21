@@ -6,6 +6,61 @@ use crate::materials::{map_native_material_settings, source_slot_plan, validate_
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
+// Scoped Orca-family plate mapping, enabled only for native-proven targets.
+// Plate identity is source intent; temperatures stay owned by resolved OEM materials.
+fn preserve_verified_bed(
+    target: &str,
+    settings: &mut Map<String, Value>,
+    source: &Map<String, Value>,
+    filament_count: usize,
+) -> Result<(), String> {
+    if target != "cc2" {
+        return Ok(());
+    }
+    let Some(bed) = source.get("curr_bed_type") else {
+        return Ok(());
+    };
+    // CC2's installed OEM machine declares multi-bed support and default enum
+    // 4 (Textured PEI). Its native importer and slicer accepted this exact name.
+    if settings
+        .get("support_multi_bed_types")
+        .and_then(Value::as_str)
+        != Some("1")
+        || settings.get("default_bed_type").and_then(Value::as_str) != Some("4")
+    {
+        return Err(
+            "CC2: OEM multi-bed capability/default does not match the verified native target"
+                .into(),
+        );
+    }
+    let keys = match bed.as_str() {
+        Some("Textured PEI Plate") => ["textured_plate_temp", "textured_plate_temp_initial_layer"],
+        Some("Cool Plate") => ["cool_plate_temp", "cool_plate_temp_initial_layer"],
+        _ => return Err("CC2: source build plate has no verified compatible OEM mapping".into()),
+    };
+    for key in keys {
+        let compatible = settings
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|values| {
+                filament_count > 0
+                    && values.len() >= filament_count
+                    && values.iter().take(filament_count).all(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str()?.parse::<f64>().ok())
+                            .is_some_and(|n| n.is_finite() && n > 0.0 && n <= 300.0)
+                    })
+            });
+        if !compatible {
+            return Err(format!(
+                "CC2: source build plate not supported by every mapped OEM material ({key})"
+            ));
+        }
+    }
+    settings.insert("curr_bed_type".into(), bed.clone());
+    Ok(())
+}
+
 const MAX_PRESERVED: usize = 64;
 const MAX_PRESERVED_KEY_BYTES: usize = 128;
 
@@ -394,6 +449,7 @@ pub fn build_native_conversion_plan(request: &Value) -> Result<Value, String> {
         preserved_names(request)?
     };
     apply_preserved(settings, source_settings, &preserved)?;
+    preserve_verified_bed(target, settings, source_settings, filament_count)?;
 
     Ok(json!({
         "profile": profile,
@@ -412,6 +468,45 @@ mod tests {
     use crate::compose_project_settings;
 
     const SECRET_START: &str = "OEM_START_SECRET_GCODE";
+
+    #[test]
+    fn cc2_verified_bed_retains_oem_temperatures_and_rejects_incompatible_slots() {
+        let source =
+            json!({"curr_bed_type": "Textured PEI Plate", "textured_plate_temp": ["55", "70"]});
+        let mut settings = json!({
+            "support_multi_bed_types":"1", "default_bed_type":"4",
+            "textured_plate_temp":["60","70"],
+            "textured_plate_temp_initial_layer":["60","70"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        preserve_verified_bed("cc2", &mut settings, source.as_object().unwrap(), 2).unwrap();
+        assert_eq!(settings["curr_bed_type"], "Textured PEI Plate");
+        assert_eq!(settings["textured_plate_temp"], json!(["60", "70"]));
+        settings.insert(
+            "textured_plate_temp_initial_layer".into(),
+            json!(["60", "0"]),
+        );
+        assert!(
+            preserve_verified_bed("cc2", &mut settings, source.as_object().unwrap(), 2).is_err()
+        );
+        let other = json!({"curr_bed_type":"Cool Plate"});
+        assert!(
+            preserve_verified_bed("cc2", &mut settings, other.as_object().unwrap(), 2).is_err()
+        );
+        settings.insert("cool_plate_temp".into(), json!(["35", "35"]));
+        settings.insert("cool_plate_temp_initial_layer".into(), json!(["35", "0"]));
+        assert!(
+            preserve_verified_bed("cc2", &mut settings, other.as_object().unwrap(), 2).is_err()
+        );
+        settings.insert("cool_plate_temp_initial_layer".into(), json!(["35", "35"]));
+        preserve_verified_bed("cc2", &mut settings, other.as_object().unwrap(), 2).unwrap();
+        assert_eq!(settings["curr_bed_type"], "Cool Plate");
+        let before = settings.clone();
+        preserve_verified_bed("c5", &mut settings, other.as_object().unwrap(), 2).unwrap();
+        assert_eq!(before, settings);
+    }
 
     fn bundle_request() -> Value {
         json!({
