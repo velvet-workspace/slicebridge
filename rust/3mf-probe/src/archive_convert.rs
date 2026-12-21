@@ -562,7 +562,7 @@ pub fn convert_archive_experimental(
     for index in 0..src.len() {
         let mut entry = src.by_index(index).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
-        if name.ends_with(".model") {
+        if name.to_ascii_lowercase().ends_with(".model") {
             if entry.size() > MAX_MODEL_XML_BYTES {
                 return Err(format!("{name}: model XML exceeds 200 MB limit"));
             }

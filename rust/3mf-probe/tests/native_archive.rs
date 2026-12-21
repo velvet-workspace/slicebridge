@@ -611,3 +611,42 @@ fn autonomous_rejects_unsafe_zip_entries_before_material_discovery() {
     assert!(!destination.exists());
     assert_eq!(fs::read(&source).unwrap(), source_before);
 }
+
+#[test]
+fn mixed_case_model_component_paint_is_remapped_like_lowercase() {
+    let fixture = Fixture::new("mixed-case-component");
+    let original = members(&fixture.source);
+    let painted = String::from_utf8(MODEL.to_vec()).unwrap()
+        .replace("v3=\"2\"/>", "v3=\"2\" paint_color=\"4C\"/>");
+    assert!(painted.contains("paint_color"));
+    let mut results = Vec::new();
+    for (case, extension) in [("lower", "model"), ("upper", "MODEL")] {
+        let source = fixture.output(&format!("source-{case}.3mf"));
+        let output = fixture.output(&format!("converted-{case}.3mf"));
+        let component = format!("3D/Objects/part.{extension}");
+        let root = format!(r#"<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p"><resources><object id="1" type="model"><components><component objectid="1" p:path="/{component}"/></components></object></resources><build><item objectid="1"/></build></model>"#);
+        let mut writer = ZipWriter::new(File::create(&source).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, bytes) in &original {
+            writer.start_file(name, opts).unwrap();
+            if name == "3D/3dmodel.model" {
+                writer.write_all(root.as_bytes()).unwrap();
+            } else {
+                writer.write_all(bytes).unwrap();
+            }
+        }
+        writer.start_file(&component, opts).unwrap();
+        writer.write_all(painted.as_bytes()).unwrap();
+        writer.finish().unwrap();
+        let before = fs::read(&source).unwrap();
+        convert_native_archive(&request_value(), &source, &output).unwrap();
+        let converted = members(&output);
+        let xml = String::from_utf8(converted[&component].clone()).unwrap();
+        assert!(!xml.contains(r#"paint_color="4C""#), "{extension}: stale source paint ID");
+        let palette = slice_filaments(&converted["Metadata/slice_info.config"]);
+        assert_eq!(palette[4].0, "5");
+        assert_eq!(fs::read(&source).unwrap(), before);
+        results.push(xml);
+    }
+    assert_eq!(results[0], results[1]);
+}
