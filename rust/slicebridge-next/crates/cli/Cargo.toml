@@ -1,0 +1,9 @@
+[package]
+name = "slicebridge-next-cli"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+slicebridge-next-engine = { path = "../engine" }
