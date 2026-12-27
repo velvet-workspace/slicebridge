@@ -1,0 +1,11 @@
+[package]
+name = "slicebridge-next-engine"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+slicebridge-3mf-probe = { path = "../../../3mf-probe" }
