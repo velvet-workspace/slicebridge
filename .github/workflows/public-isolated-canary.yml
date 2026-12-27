@@ -1,17 +1,26 @@
 name: Public isolated runner canary
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Target isolated guest
+        type: choice
+        required: true
+        default: linux
+        options: [linux, macos, windows]
 permissions:
   contents: read
 jobs:
-  linux-canary:
-    if: github.ref == 'refs/heads/main'
+  isolated:
+    name: ${{ inputs.platform }}-canary
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["linux","windows","macos"]'), inputs.platform)
     runs-on:
       group: velvet-public-isolated
-      labels: vf-public-linux-x64-slicebridge
-    timeout-minutes: 10
+      labels: ${{ inputs.platform == 'macos' && 'vf-public-macos-arm64-slicebridge' || inputs.platform == 'windows' && 'vf-public-windows-x64-slicebridge' || 'vf-public-linux-x64-slicebridge' }}
+    timeout-minutes: 20
     steps:
       - name: Verify unprivileged runner
+        if: inputs.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -20,8 +29,55 @@ jobs:
           test "$(id -u)" -ne 0
           if sudo -n true 2>/dev/null; then exit 1; fi
           if findmnt -rn -o FSTYPE | grep -Eq '^(9p|virtiofs|cifs|nfs|fuse.sshfs)$'; then exit 1; fi
+      - name: Verify standard macOS account and mounts
+        if: inputs.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
+          test "$(id -un)" = gha-public
+          if id -Gn | tr ' ' '\n' | grep -qx admin; then exit 1; fi
+          if sudo -n true 2>/dev/null; then exit 1; fi
+          if mount | grep -Eq '\((virtiofs|smbfs|nfs|9p)[,)]'; then exit 1; fi
+      - name: Verify standard Windows account
+        if: inputs.platform == 'windows'
+        shell: powershell
+        run: |
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:USERNAME -ne 'gha-public') { throw 'Unexpected guest' }
+          $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrative runner' }
+          if (Get-PSDrive -PSProvider FileSystem | Where-Object DisplayRoot) { throw 'Network drive attached' }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Verify publisher provenance, builder coverage and retries
+        if: inputs.platform == 'linux'
         run: python3 -m unittest discover -s tests -p 'test_publish_*.py' -v
+      - name: Verify publisher and printer catalog without publishing (macos)
+        if: inputs.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/env89"
+          source "$RUNNER_TEMP/env89/bin/activate"
+          python -m unittest discover -s tests -p 'test_publish_*.py' -v
+          python catalog/tools/check.py catalog
+          python -m unittest discover -s catalog/tests -v
+          python -c "import json; json.load(open('catalog/schema-v1.json',encoding='utf-8'))"
+      - name: Verify publisher and printer catalog without publishing (windows)
+        if: inputs.platform == 'windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m venv "$env:RUNNER_TEMP\env89"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:Path = "$env:RUNNER_TEMP\env89\Scripts;$env:Path"
+          python -m unittest discover -s tests -p 'test_publish_*.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python catalog/tools/check.py catalog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s catalog/tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import json; json.load(open('catalog/schema-v1.json',encoding='utf-8'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
