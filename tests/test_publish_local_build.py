@@ -1,6 +1,7 @@
 """Local experimental build release provenance contract tests."""
 import importlib.util
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -58,8 +59,17 @@ class TestLocalBuildPublisher(unittest.TestCase):
             with self.assertRaises(ValueError):
                 module.validate_files([str(empty)])
             link = base / "linked.zip"
-            link.symlink_to(a)
-            with self.assertRaises(ValueError):
+            # A standard Windows account may read symlinks but cannot create
+            # them. The isolated VM can supply a real link made before CI.
+            fixture = os.environ.get("SLICEBRIDGE_TEST_SYMLINK") if sys.platform == "win32" else None
+            if fixture:
+                link = pathlib.Path(fixture)
+            else:
+                link.symlink_to(a)
+            self.assertTrue(link.is_symlink())
+            target = link.resolve(strict=True)
+            self.assertEqual(module.validate_files([str(target)]), [target])
+            with self.assertRaisesRegex(ValueError, "not a symlink"):
                 module.validate_files([str(link)])
 
     def test_source_requires_clean_worktree_and_verified_remote(self):
