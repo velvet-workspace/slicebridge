@@ -120,7 +120,7 @@ jobs:
           $buildInfo = go version -m $exe | Out-String
           if ($LASTEXITCODE -ne 0 -or !$buildInfo.Contains($commit)) { throw 'Go executable build commit mismatch' }
       - name: Upload Windows one-file beta
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: slicebridge-windows-single-exe
           path: native/build/bin/SliceBridge.exe
@@ -190,7 +190,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$APP/Contents/Info.plist")" = slicebridge
           ditto -c -k --sequesterRsrc --keepParent "$APP" build/bin/SliceBridge-macOS-Apple-Silicon.zip
       - name: Upload macOS native beta (ad-hoc signed)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: slicebridge-macos-apple-silicon-adhoc
           path: native/build/bin/SliceBridge-macOS-Apple-Silicon.zip

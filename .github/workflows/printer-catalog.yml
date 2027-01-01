@@ -63,7 +63,7 @@ jobs:
           cd catalog/build-output
           sha256sum --check *.sha256
       - name: Upload verified metadata-only bundle (not a product release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: slicebridge-catalog-metadata-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
